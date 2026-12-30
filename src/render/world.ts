@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GRID, HALF_GRID, WELL_RADIUS } from '../sim/config';
+import { shadowMapSize, type GraphicsSettings, type ToneMappingMode } from '../settings';
 import { centerOfBuilding } from '../sim/engine';
 import type { Building, BuildingType, Rot, Villager } from '../sim/types';
 import { createAmbient, type AmbientHandle } from './ambient';
@@ -12,6 +13,12 @@ import { addBox, boxGeo } from './prims';
 import { ROAD_N, ROAD_S, roadKind, roadMask } from './roadShape';
 
 export type Tool = BuildingType | 'demolish';
+
+function threeToneMapping(mode: ToneMappingMode): THREE.ToneMapping {
+  if (mode === 'reinhard') return THREE.ReinhardToneMapping;
+  if (mode === 'linear') return THREE.LinearToneMapping;
+  return THREE.ACESFilmicToneMapping;
+}
 
 export interface GhostUpdate {
   gx: number;
@@ -76,7 +83,8 @@ export class GameWorld {
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    // preserveDrawingBuffer lets the frame-generation overlay copy finished WebGL frames to a 2D canvas
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -125,6 +133,76 @@ export class GameWorld {
     const h = this.canvas.clientHeight || window.innerHeight;
     this.renderer.setSize(w, h, false);
     this.cam.setViewport(w, h);
+  }
+
+  /** Apply a graphics preset / custom settings object to the live renderer and scene. */
+  applyGraphics(g: GraphicsSettings): void {
+    const renderer = this.renderer;
+    const ratio = Math.min(window.devicePixelRatio || 1, g.maxPixelRatio) * g.resolutionScale;
+    renderer.setPixelRatio(Math.max(0.25, ratio));
+    renderer.toneMappingExposure = g.exposure;
+    renderer.toneMapping = threeToneMapping(g.toneMapping);
+
+    const wantShadows = g.shadows !== 'off';
+    // Three r188 removed PCFSoftShadowMap (it warns and falls back to PCF), so every enabled level uses PCF.
+    const wantType = THREE.PCFShadowMap;
+    const shadowStateChanged = renderer.shadowMap.enabled !== wantShadows || renderer.shadowMap.type !== wantType;
+    renderer.shadowMap.enabled = wantShadows;
+    renderer.shadowMap.type = wantType;
+    if (shadowStateChanged) {
+      renderer.shadowMap.needsUpdate = true;
+      // shadow map type / enabled are baked into compiled materials, so they must recompile
+      this.scene.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) if (m) m.needsUpdate = true;
+      });
+    }
+    this.ambient.setShadowSize(shadowMapSize(g.shadows));
+    this.ambient.setDetail(g.ambientDetail);
+    this.resize();
+  }
+
+  /** Unmasked WebGL renderer string (or a safe fallback) for the GPU detection button. */
+  getGpuInfo(): string {
+    try {
+      const gl = this.renderer.getContext();
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      if (ext) {
+        const s = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+        if (typeof s === 'string' && s.trim()) return s.trim();
+      }
+      const s = gl.getParameter(gl.RENDERER);
+      return typeof s === 'string' && s.trim() ? s.trim() : 'Unknown GPU';
+    } catch {
+      return 'Unknown GPU';
+    }
+  }
+
+  /** Live renderer state used by the debug API to verify that settings actually took effect. */
+  getGraphicsProbe(): {
+    pixelRatio: number;
+    shadowsEnabled: boolean;
+    shadowSize: number;
+    ambientDetail: string;
+    toneMapping: 'aces' | 'reinhard' | 'linear' | 'other';
+    exposure: number;
+    gpu: string;
+    preserveDrawingBuffer: boolean;
+  } {
+    const tm = this.renderer.toneMapping;
+    const toneMapping = tm === THREE.ACESFilmicToneMapping ? 'aces' : tm === THREE.ReinhardToneMapping ? 'reinhard' : tm === THREE.LinearToneMapping ? 'linear' : 'other';
+    return {
+      pixelRatio: this.renderer.getPixelRatio(),
+      shadowsEnabled: this.renderer.shadowMap.enabled,
+      shadowSize: this.ambient.getShadowSize(),
+      ambientDetail: this.ambient.getDetail(),
+      toneMapping,
+      exposure: this.renderer.toneMappingExposure,
+      gpu: this.getGpuInfo(),
+      preserveDrawingBuffer: this.renderer.getContext().getContextAttributes()?.preserveDrawingBuffer ?? false,
+    };
   }
 
   // ------------------------------------------------------------ buildings

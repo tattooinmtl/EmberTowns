@@ -219,6 +219,146 @@ async function runDesktop() {
   console.log('INFO  booted in ' + (Date.now() - t0) + 'ms');
   await sleep(700);
 
+  // ============================================================ 1a. start menu + options & graphics
+  const menu0 = await ev(() => {
+    const el = document.getElementById('start-menu');
+    const card = el.querySelector('.start-card').getBoundingClientRect();
+    const btn = (id) => (document.getElementById(id)?.textContent || '').replace(/\s+/g, ' ').trim();
+    const top = document.getElementById('topbar');
+    return {
+      hidden: el.hidden,
+      card: { x: Math.round(card.x), y: Math.round(card.y), w: Math.round(card.width), h: Math.round(card.height) },
+      vw: innerWidth, vh: innerHeight,
+      bodyClass: document.body.className,
+      hudHidden: getComputedStyle(top).display === 'none' && getComputedStyle(document.getElementById('dock')).display === 'none' && getComputedStyle(document.getElementById('ledger')).display === 'none',
+      buttons: [btn('btn-play'), btn('btn-options'), btn('btn-handbook')],
+      presetChip: btn('start-preset'),
+      overflowX: document.documentElement.scrollWidth - innerWidth,
+    };
+  });
+  check('start menu opens on boot with Start Building, Options & Graphics and Handbook, HUD hidden', !menu0.hidden && menu0.card.w > 0 && menu0.card.x >= 0 && menu0.card.x + menu0.card.w <= menu0.vw && menu0.card.y >= 0 && menu0.card.y + menu0.card.h <= menu0.vh && menu0.bodyClass.includes('in-menu') && menu0.hudHidden && menu0.buttons[0].includes('Start Building') && menu0.buttons[1].includes('Options') && menu0.buttons[2].includes('Handbook') && menu0.presetChip.includes('RTX 3060') && menu0.overflowX <= 0, JSON.stringify(menu0));
+  const st0 = await ev(() => window.__ember.settings());
+  check('default graphics preset is Desktop · RTX 3060: 100% res, 2048px soft shadows, 60 FPS cap, Frame Gen off', st0.preset === 'rtx3060' && st0.resolutionScale === 1 && st0.maxPixelRatio === 2 && st0.shadows === 'high' && st0.ambientDetail === 'high' && st0.frameRateCap === 60 && st0.frameGen === 'off' && st0.showFps === false && st0.runtime.shadowsEnabled === true && st0.runtime.shadowSize === 2048 && st0.runtime.pixelRatio === 1 && st0.runtime.toneMapping === 'aces' && st0.runtime.preserveDrawingBuffer === true && st0.menuOpen === true && st0.settingsOpen === false, JSON.stringify(st0));
+  const sFrozenMenu = await snap();
+  await sleep(450);
+  const sFrozenMenu2 = await snap();
+  check('simulation stays frozen while the start menu is open', sFrozenMenu.time === sFrozenMenu2.time && sFrozenMenu2.time === 0 && sFrozenMenu2.coins === 600, `time ${sFrozenMenu.time} -> ${sFrozenMenu2.time}`);
+  await shot('desktop-00-start-menu.png', 300);
+
+  await page.locator('#btn-options').click();
+  await sleep(320);
+  const opt0 = await ev(() => {
+    const el = document.getElementById('settings-modal');
+    const card = el.querySelector('.settings-card').getBoundingClientRect();
+    const body = el.querySelector('.settings-body');
+    const cards = Array.from(el.querySelectorAll('#preset-list .preset-card')).map((c) => ({ id: c.dataset.preset, active: c.classList.contains('is-active'), text: (c.textContent || '').replace(/\s+/g, ' ').trim() }));
+    const ids = ['set-resolution', 'set-shadows', 'set-ambient', 'set-tonemap', 'set-exposure', 'set-fpscap', 'set-framegen', 'set-showfps', 'btn-detect-gpu', 'btn-fullscreen', 'btn-settings-reset'];
+    return {
+      hidden: el.hidden,
+      cards,
+      controls: ids.every((id) => !!document.getElementById(id)),
+      fgOptions: Array.from(document.querySelectorAll('#set-framegen option')).map((o) => o.value),
+      card: { x: Math.round(card.x), y: Math.round(card.y), w: Math.round(card.width), h: Math.round(card.height) },
+      vw: innerWidth, vh: innerHeight,
+      bodyFits: body.scrollHeight <= body.clientHeight + 1,
+      settingsOpen: window.__ember.settings().settingsOpen,
+    };
+  });
+  check('options dialog lists four graphics presets from AMD Radeon 680M (3 GB VRAM) to RTX (8 GB VRAM)', !opt0.hidden && opt0.settingsOpen === true && opt0.cards.length === 4 && opt0.cards[0].id === '680m' && opt0.cards[0].text.includes('AMD Radeon 680M') && opt0.cards[0].text.includes('3 GB VRAM') && opt0.cards[1].text.includes('GTX 1650') && opt0.cards[1].text.includes('4 GB VRAM') && opt0.cards[2].text.includes('RTX 3060') && opt0.cards[2].active === true && opt0.cards[3].id === 'rtx8g' && opt0.cards[3].text.includes('RTX') && opt0.cards[3].text.includes('8 GB VRAM'), JSON.stringify(opt0.cards.map((c) => ({ id: c.id, active: c.active }))));
+  check('options dialog offers frame generation, FPS cap, resolution, shadows, ambient, tone mapping, exposure, FPS badge, GPU detect, fullscreen and reset', opt0.controls && opt0.fgOptions.join(',') === 'off,2x', JSON.stringify({ controls: opt0.controls, fgOptions: opt0.fgOptions }));
+  check('options dialog fits within the 1440x900 viewport without scrolling and no page overflow', opt0.card.x >= 0 && opt0.card.y >= 0 && opt0.card.x + opt0.card.w <= opt0.vw && opt0.card.y + opt0.card.h <= opt0.vh && opt0.bodyFits, JSON.stringify({ card: opt0.card, bodyFits: opt0.bodyFits }));
+  await shot('desktop-00-options.png', 250);
+
+  await page.locator("#preset-list [data-preset='680m']").click();
+  await sleep(420);
+  const st680 = await ev(() => window.__ember.settings());
+  check('Mobile · AMD Radeon 680M preset applies 70% resolution, 1024px low shadows, low ambient, 30 FPS cap and Frame Gen off', st680.preset === '680m' && st680.resolutionScale === 0.7 && st680.maxPixelRatio === 1 && st680.shadows === 'low' && st680.ambientDetail === 'low' && st680.frameRateCap === 30 && st680.frameGen === 'off' && st680.showFps === false && st680.runtime.pixelRatio === 0.7 && st680.runtime.shadowSize === 1024 && st680.runtime.shadowsEnabled === true && st680.runtime.ambientDetail === 'low' && Math.abs(st680.runtime.exposure - 1.04) < 1e-6 && st680.frameGenActive === false, JSON.stringify({ preset: st680.preset, runtime: st680.runtime }));
+  await shot('desktop-00-options-680m.png', 350);
+
+  await page.locator("#preset-list [data-preset='rtx8g']").click();
+  await page.waitForFunction(() => window.__ember.settings().generatedFrames >= 2, null, { timeout: 30000 }).catch(() => {});
+  const st8g = await ev(() => window.__ember.settings());
+  check('RTX 8 GB preset applies 4096px ultra shadows, 120 FPS cap, Frame Gen 2×, FPS badge and 100% resolution', st8g.preset === 'rtx8g' && st8g.resolutionScale === 1 && st8g.maxPixelRatio === 2 && st8g.shadows === 'ultra' && st8g.ambientDetail === 'high' && st8g.frameRateCap === 120 && st8g.frameGen === '2x' && st8g.showFps === true && st8g.runtime.shadowSize === 4096 && st8g.runtime.shadowsEnabled === true && st8g.runtime.ambientDetail === 'high' && Math.abs(st8g.runtime.exposure - 1.07) < 1e-6 && st8g.frameGenActive === true, JSON.stringify({ preset: st8g.preset, fg: st8g.frameGen, runtime: st8g.runtime, active: st8g.frameGenActive }));
+  const fgProbe = await ev(() => {
+    const o = document.getElementById('fg-overlay');
+    const s = window.__ember.settings();
+    let px = null;
+    try {
+      const c = o.getContext('2d');
+      const d = c.getImageData(Math.floor(o.width / 2), Math.floor(o.height / 2), 1, 1).data;
+      px = [d[0], d[1], d[2], d[3]];
+    } catch (e) {
+      px = String(e);
+    }
+    return { generated: s.generatedFrames, renderFps: s.renderFps, fps: s.fps, overlayW: o.width, overlayH: o.height, px, fpsHiddenAttr: document.getElementById('fps-counter').hidden };
+  });
+  check('Frame Generation 2× renders 3D at half rate and composites blended frames into the 2D overlay', fgProbe.generated >= 2 && Array.isArray(fgProbe.px) && fgProbe.px[3] === 255 && fgProbe.px[0] + fgProbe.px[1] + fgProbe.px[2] > 45 && fgProbe.overlayW > 0 && fgProbe.overlayH > 0 && fgProbe.renderFps <= fgProbe.fps && fgProbe.fpsHiddenAttr === false, JSON.stringify(fgProbe));
+  await shot('desktop-00-framegen.png', 150);
+
+  await page.locator('#set-framegen').selectOption('off');
+  await sleep(350);
+  const stCustom = await ev(() => ({
+    s: window.__ember.settings(),
+    chip: document.getElementById('preset-current').textContent,
+    startChip: document.getElementById('start-preset').textContent,
+    hint: document.getElementById('framegen-hint').textContent,
+    activeCards: document.querySelectorAll('#preset-list .preset-card.is-active').length,
+  }));
+  check('changing a graphics control marks the preset as Custom and stops frame generation', stCustom.s.preset === 'custom' && stCustom.s.frameGen === 'off' && stCustom.s.frameGenActive === false && stCustom.chip.includes('Custom') && stCustom.startChip.includes('Custom') && stCustom.hint.includes('full 3D render') && stCustom.activeCards === 0, JSON.stringify({ preset: stCustom.s.preset, chip: stCustom.chip, activeCards: stCustom.activeCards }));
+
+  await page.locator("#preset-list [data-preset='680m']").click();
+  await sleep(260);
+  await page.locator('#set-resolution').evaluate((el) => { el.value = '80'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  await sleep(320);
+  const stRes = await ev(() => ({ s: window.__ember.settings(), val: document.getElementById('val-res').textContent, chip: document.getElementById('preset-current').textContent }));
+  check('resolution slider scales the renderer and switches the preset to Custom', stRes.s.resolutionScale === 0.8 && stRes.s.preset === 'custom' && Math.abs(stRes.s.runtime.pixelRatio - 0.8) < 1e-6 && stRes.val === '80%' && stRes.chip.includes('Custom'), JSON.stringify({ preset: stRes.s.preset, scale: stRes.s.resolutionScale, pixelRatio: stRes.s.runtime.pixelRatio, val: stRes.val }));
+
+  await page.locator('#btn-detect-gpu').click();
+  await sleep(420);
+  const detected = await ev(() => ({ s: window.__ember.settings(), txt: document.getElementById('detect-result').textContent, active: document.querySelector('#preset-list .preset-card.is-active')?.dataset.preset || '' }));
+  check('Detect my GPU applies the closest hardware preset and reports the renderer (SwiftShader falls back to RTX 3060)', detected.s.preset === 'rtx3060' && detected.active === 'rtx3060' && detected.txt.includes('Detected') && detected.txt.includes('RTX 3060') && detected.s.runtime.shadowSize === 2048, JSON.stringify({ preset: detected.s.preset, txt: detected.txt }));
+
+  await page.locator("#preset-list [data-preset='rtx3060']").click();
+  await sleep(300);
+  await page.locator('#settings-modal .modal-head .insp-close').click();
+  await sleep(280);
+  const optClosed = await ev(() => {
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem('embertowns.settings.v1') || 'null'); } catch { stored = null; }
+    return { hidden: document.getElementById('settings-modal').hidden, open: window.__ember.settings().settingsOpen, preset: window.__ember.settings().preset, stored };
+  });
+  check('closing options returns to the start menu and settings persist in localStorage', optClosed.hidden && optClosed.open === false && optClosed.preset === 'rtx3060' && !!optClosed.stored && optClosed.stored.preset === 'rtx3060' && optClosed.stored.resolutionScale === 1 && optClosed.stored.frameGen === 'off' && optClosed.stored.shadows === 'high', JSON.stringify({ hidden: optClosed.hidden, preset: optClosed.preset, stored: optClosed.stored && { preset: optClosed.stored.preset, res: optClosed.stored.resolutionScale, fg: optClosed.stored.frameGen, shadows: optClosed.stored.shadows } }));
+
+  await page.locator('#btn-handbook').click();
+  await sleep(300);
+  const helpOverMenu = await ev(() => {
+    const h = document.getElementById('help-modal');
+    const sm = document.getElementById('start-menu');
+    const b = h.querySelector('.modal-card').getBoundingClientRect();
+    const el = document.elementFromPoint(Math.round(b.x + b.width / 2), Math.round(b.y + 30));
+    return { helpHidden: h.hidden, startHidden: sm.hidden, zHelp: Number(getComputedStyle(h).zIndex), zStart: Number(getComputedStyle(sm).zIndex), zSettings: Number(getComputedStyle(document.getElementById('settings-modal')).zIndex), onTop: !!el && !!el.closest('#help-modal'), helpOpen: window.__ember.settings().helpOpen, bodyClass: document.body.className };
+  });
+  check('Handbook opens above the start menu and keeps the town paused behind it', !helpOverMenu.helpHidden && !helpOverMenu.startHidden && helpOverMenu.zHelp > helpOverMenu.zStart && helpOverMenu.zSettings > helpOverMenu.zStart && helpOverMenu.zHelp < 200 && helpOverMenu.onTop && helpOverMenu.helpOpen === true && helpOverMenu.bodyClass.includes('in-menu'), JSON.stringify(helpOverMenu));
+  await shot('desktop-00-handbook.png', 200);
+  await page.keyboard.press('Escape');
+  await sleep(240);
+  const afterEscHelp = await ev(() => ({ helpHidden: document.getElementById('help-modal').hidden, startHidden: document.getElementById('start-menu').hidden, menuOpen: window.__ember.settings().menuOpen, settingsOpen: window.__ember.settings().settingsOpen }));
+  check('Escape closes the Handbook first and leaves the start menu open', afterEscHelp.helpHidden && !afterEscHelp.startHidden && afterEscHelp.menuOpen === true && afterEscHelp.settingsOpen === false, JSON.stringify(afterEscHelp));
+
+  await page.locator('#btn-play').click();
+  await sleep(800);
+  const started = await ev(() => ({
+    startHidden: document.getElementById('start-menu').hidden,
+    bodyClass: document.body.className,
+    topbar: getComputedStyle(document.getElementById('topbar')).display,
+    dock: getComputedStyle(document.getElementById('dock')).display,
+    settings: window.__ember.settings(),
+    snap: { paused: window.__ember.snapshot().paused, speed: window.__ember.snapshot().speed, time: window.__ember.snapshot().time },
+    cam: { tx: window.__ember.cam.tx, tz: window.__ember.cam.tz, yaw: window.__ember.cam.yaw, dist: window.__ember.cam.dist },
+  }));
+  check('Start Building closes the start menu, reveals the HUD and starts the simulation at 1×', started.startHidden && !started.bodyClass.includes('in-menu') && started.topbar !== 'none' && started.dock !== 'none' && started.settings.menuOpen === false && started.snap.paused === false && started.snap.speed === 1 && started.snap.time > 0, JSON.stringify({ startHidden: started.startHidden, bodyClass: started.bodyClass, snap: started.snap }));
+  check('camera returns to its default framing after leaving the start menu', Math.abs(started.cam.tx + 0.6) < 1e-6 && Math.abs(started.cam.tz) < 1e-6 && Math.abs(started.cam.yaw - 0.68) < 1e-6 && Math.abs(started.cam.dist - 31) < 1e-6, JSON.stringify(started.cam));
+
   let s = await snap();
   let p = await probes();
   check('initial snapshot: coins 600, pop 4, jobs 1, water 2/2, 15 buildings', s.coins === 600 && s.pop === 4 && s.jobs === 1 && s.water.required === 2 && s.water.covered === 2 && s.buildings.length === 15, `coins=${s.coins} pop=${s.pop} jobs=${s.jobs} water=${JSON.stringify(s.water)} buildings=${s.buildings.length}`);
@@ -244,6 +384,35 @@ async function runDesktop() {
   check('ledger lists all 12 resources', hud0.ledgerChips === 12, String(hud0.ledgerChips));
   check('no horizontal overflow on desktop', hud0.overflowX <= 0, 'overflowX=' + hud0.overflowX);
   await shot('desktop-01-initial.png', 400);
+
+  // ============================================================ 1b. in-game options (gear button, FPS badge, G hotkey)
+  await page.locator('#btn-settings').click();
+  await sleep(260);
+  const gearOpen = await ev(() => ({ hidden: document.getElementById('settings-modal').hidden, open: window.__ember.settings().settingsOpen }));
+  check('in-game gear button opens Options over the running town', !gearOpen.hidden && gearOpen.open === true, JSON.stringify(gearOpen));
+  await page.locator('#set-showfps').check();
+  await sleep(700);
+  const fpsOn = await ev(() => {
+    const f = document.getElementById('fps-counter');
+    const b = f.getBoundingClientRect();
+    return { hidden: f.hidden, display: getComputedStyle(f).display, text: f.textContent, fps: window.__ember.settings().fps, preset: window.__ember.settings().preset, showFps: window.__ember.settings().showFps, rect: { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) }, vw: innerWidth };
+  });
+  check('Show FPS counter displays the live FPS badge in the top bar', fpsOn.hidden === false && fpsOn.display !== 'none' && /\d+ FPS/.test(fpsOn.text) && fpsOn.showFps === true && fpsOn.fps >= 1 && fpsOn.rect.w > 20 && fpsOn.rect.x >= 0 && fpsOn.rect.x + fpsOn.rect.w <= fpsOn.vw, JSON.stringify(fpsOn));
+  await shot('desktop-00-ingame-options.png', 200);
+  await page.locator('#btn-settings-reset').click();
+  await sleep(300);
+  const resetGame = await ev(() => ({ preset: window.__ember.settings().preset, showFps: window.__ember.settings().showFps, fpsHidden: document.getElementById('fps-counter').hidden, shadowSize: window.__ember.settings().runtime.shadowSize }));
+  check('Reset defaults restores the RTX 3060 preset and hides the FPS badge', resetGame.preset === 'rtx3060' && resetGame.showFps === false && resetGame.fpsHidden === true && resetGame.shadowSize === 2048, JSON.stringify(resetGame));
+  await page.keyboard.press('Escape');
+  await sleep(220);
+  const gearClosed = await ev(() => ({ hidden: document.getElementById('settings-modal').hidden, open: window.__ember.settings().settingsOpen }));
+  check('Escape closes the in-game Options dialog', gearClosed.hidden === true && gearClosed.open === false, JSON.stringify(gearClosed));
+  await page.keyboard.press('g');
+  await sleep(220);
+  const gKeyOpen = await ev(() => window.__ember.settings().settingsOpen);
+  check('G hotkey opens Options in-game', gKeyOpen === true);
+  await page.keyboard.press('Escape');
+  await sleep(220);
 
   // ============================================================ 2. pause / speed
   await page.keyboard.press('Space');
@@ -1061,7 +1230,59 @@ async function runMobile() {
   await page.goto(srv.url, { waitUntil: 'load', timeout: 60000 });
   await page.waitForFunction(() => window.__ember && window.__ember.ready === true, null, { timeout: 120000 });
   await page.waitForFunction(() => !document.getElementById('boot'), null, { timeout: 30000 });
-  await sleep(1000);
+  await sleep(800);
+
+  // start menu + options on a phone-sized screen
+  const mStart = await ev(() => {
+    const el = document.getElementById('start-menu');
+    const card = el.querySelector('.start-card').getBoundingClientRect();
+    const play = document.getElementById('btn-play').getBoundingClientRect();
+    const elAtPlay = document.elementFromPoint(Math.round(play.x + play.width / 2), Math.round(play.y + play.height / 2));
+    return {
+      hidden: el.hidden,
+      bodyClass: document.body.className,
+      card: { x: Math.round(card.x), y: Math.round(card.y), w: Math.round(card.width), h: Math.round(card.height) },
+      play: { x: Math.round(play.x), y: Math.round(play.y), w: Math.round(play.width), h: Math.round(play.height) },
+      vw: innerWidth, vh: innerHeight,
+      overflowX: document.documentElement.scrollWidth - innerWidth,
+      playOnTop: !!elAtPlay && !!elAtPlay.closest('#btn-play'),
+      scrollY: el.scrollTop,
+    };
+  });
+  report.mobile.startMenu = mStart;
+  check('mobile: start menu fits the 390x844 viewport with a large tappable Start Building button', !mStart.hidden && mStart.bodyClass.includes('in-menu') && mStart.card.x >= 0 && mStart.card.x + mStart.card.w <= mStart.vw && mStart.card.y >= 0 && mStart.card.y + mStart.card.h <= mStart.vh && mStart.play.h >= 44 && mStart.play.w >= 200 && mStart.overflowX <= 0 && mStart.playOnTop && mStart.scrollY === 0, JSON.stringify(mStart));
+  await mShot('mobile-00-start-menu.png', 300);
+
+  await page.locator('#btn-options').tap();
+  await sleep(380);
+  const mOpt = await ev(() => {
+    const el = document.getElementById('settings-modal');
+    const card = el.querySelector('.settings-card').getBoundingClientRect();
+    const body = el.querySelector('.settings-body');
+    const cards = Array.from(el.querySelectorAll('.preset-card')).map((c) => ({ id: c.dataset.preset, w: Math.round(c.getBoundingClientRect().width), h: Math.round(c.getBoundingClientRect().height) }));
+    return {
+      hidden: el.hidden,
+      cards,
+      card: { x: Math.round(card.x), y: Math.round(card.y), w: Math.round(card.width), h: Math.round(card.height) },
+      vw: innerWidth, vh: innerHeight,
+      bodyOverflowX: body.scrollWidth - body.clientWidth,
+      bodyScrollable: body.scrollHeight > body.clientHeight,
+      overflowX: document.documentElement.scrollWidth - innerWidth,
+    };
+  });
+  report.mobile.options = mOpt;
+  check('mobile: options opens as a single-column scrollable sheet with all four presets and no horizontal overflow', !mOpt.hidden && mOpt.cards.length === 4 && mOpt.cards.every((c) => c.w > 250 && c.w <= mOpt.card.w) && mOpt.card.x >= 0 && mOpt.card.y >= 0 && mOpt.card.x + mOpt.card.w <= mOpt.vw && mOpt.card.y + mOpt.card.h <= mOpt.vh + 1 && mOpt.bodyOverflowX <= 0 && mOpt.bodyScrollable && mOpt.overflowX <= 0, JSON.stringify(mOpt));
+  await mShot('mobile-00-options.png', 300);
+  await page.locator('#settings-modal .modal-head .insp-close').tap();
+  await sleep(300);
+  const mClosed = await ev(() => ({ hidden: document.getElementById('settings-modal').hidden, startHidden: document.getElementById('start-menu').hidden }));
+  check('mobile: closing options returns to the start menu', mClosed.hidden === true && mClosed.startHidden === false, JSON.stringify(mClosed));
+  await page.locator('#btn-play').tap();
+  await sleep(900);
+  const mStarted = await ev(() => ({ startHidden: document.getElementById('start-menu').hidden, bodyClass: document.body.className, topbar: getComputedStyle(document.getElementById('topbar')).display, dock: getComputedStyle(document.getElementById('dock')).display, menuOpen: window.__ember.settings().menuOpen }));
+  check('mobile: tapping Start Building hides the start menu and shows the HUD', mStarted.startHidden && !mStarted.bodyClass.includes('in-menu') && mStarted.topbar !== 'none' && mStarted.dock !== 'none' && mStarted.menuOpen === false, JSON.stringify(mStarted));
+  await sleep(300);
+
   const metrics = await ev(() => {
     const r = (id) => { const el = document.getElementById(id); const b = el.getBoundingClientRect(); return { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height), display: getComputedStyle(el).display }; };
     return { innerW: window.innerWidth, innerH: window.innerHeight, scrollW: document.documentElement.scrollWidth, dpr: window.devicePixelRatio, topbar: r('topbar'), ledger: r('ledger'), objectives: r('objectives'), dock: r('dock'), cam: r('camera-controls'), hint: r('tool-hint') };

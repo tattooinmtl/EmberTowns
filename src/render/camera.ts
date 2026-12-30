@@ -123,6 +123,21 @@ export class MapCamera {
     this.dist = this.defDist;
   }
 
+  /** Snap the smoothed camera to its desired state immediately (no easing). */
+  settle(): void {
+    this.ctx = this.tx;
+    this.ctz = this.tz;
+    this.cyaw = this.yaw;
+    this.cpitch = this.pitch;
+    this.cdist = this.dist;
+    this.apply(1);
+  }
+
+  /** Default framing values for the current viewport width (wide or portrait presets). */
+  getDefaultFraming(): { tx: number; tz: number; yaw: number; pitch: number; dist: number } {
+    return { tx: this.defTx, tz: this.defTz, yaw: this.defYaw, pitch: this.defPitch, dist: this.defDist };
+  }
+
   /** Continuous keyboard movement: WASD/arrows pan, Q/E rotate, +/- or PageUp/Down zoom. */
   update(dt: number, keys: Set<string>): void {
     const panSpeed = 8.5 * (this.cdist / 30) * dt;

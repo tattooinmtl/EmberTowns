@@ -1,9 +1,14 @@
 import * as THREE from 'three';
+import type { AmbientDetail } from '../settings';
 import { PAL, mat, dodecaGeo, icoGeo } from './prims';
 import { rng } from './prims';
 
 export interface AmbientHandle {
   update(dt: number, elapsed: number): void;
+  setShadowSize(size: number): void;
+  getShadowSize(): number;
+  setDetail(detail: AmbientDetail): void;
+  getDetail(): AmbientDetail;
 }
 
 function roundedRectShape(w: number, h: number, r: number): THREE.Shape {
@@ -116,7 +121,9 @@ export function createAmbient(scene: THREE.Scene, renderer: THREE.WebGLRenderer)
   const sun = new THREE.DirectionalLight(0xffe0ad, 2.55);
   sun.position.set(-14, 23, 11);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(2048, 2048);
+  let shadowSize = 2048;
+  let detail: AmbientDetail = 'high';
+  sun.shadow.mapSize.set(shadowSize, shadowSize);
   sun.shadow.camera.left = -24;
   sun.shadow.camera.right = 24;
   sun.shadow.camera.top = 24;
@@ -416,7 +423,32 @@ export function createAmbient(scene: THREE.Scene, renderer: THREE.WebGLRenderer)
     birds.push({ group: bg, wingL, wingR, cx: -2 + brnd() * 4, cz: -1 + brnd() * 4, r: 5.5 + brnd() * 5.5, speed: 0.16 + brnd() * 0.13, phase: brnd() * 6.28, y: 7.2 + brnd() * 2.8 });
   }
 
+  const applyDetail = (): void => {
+    for (const c of clouds) c.group.visible = detail !== 'low';
+    for (const b of birds) b.group.visible = detail === 'high';
+  };
+
   return {
+    setShadowSize(size: number) {
+      const next = Math.max(0, Math.round(size));
+      if (next === shadowSize) return;
+      shadowSize = next;
+      if (next <= 0) return;
+      sun.shadow.mapSize.set(next, next);
+      // drop the old render target so the next frame builds one at the new size
+      sun.shadow.map?.dispose();
+      sun.shadow.map = null;
+    },
+    getShadowSize() {
+      return shadowSize;
+    },
+    setDetail(next: AmbientDetail) {
+      detail = next;
+      applyDetail();
+    },
+    getDetail() {
+      return detail;
+    },
     update(dt: number, elapsed: number) {
       // pond surface ripples (local vertex heights)
       for (let i = 0; i < sp.count; i++) {
@@ -432,11 +464,11 @@ export function createAmbient(scene: THREE.Scene, renderer: THREE.WebGLRenderer)
         l.position.y = 0.105 + Math.sin(elapsed * 1.8 + i * 1.4) * 0.018;
         l.rotation.y = elapsed * 0.08 * (i % 2 ? 1 : -1);
       }
-      for (const c of clouds) {
+      if (detail !== 'low') for (const c of clouds) {
         c.group.position.x += c.speed * dt;
         if (c.group.position.x > 34) c.group.position.x = -34;
       }
-      for (const b of birds) {
+      if (detail === 'high') for (const b of birds) {
         const u = elapsed * b.speed + b.phase;
         const x = b.cx + Math.cos(u) * b.r;
         const z = b.cz + Math.sin(u) * b.r;

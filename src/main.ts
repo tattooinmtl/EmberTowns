@@ -4,7 +4,9 @@ import { TownEngine, centerOfBuilding, footprintFor } from './sim/engine';
 import type { AddonType, BakeryMode, Rot, Snapshot } from './sim/types';
 import type { MapCamera } from './render/camera';
 import { GameWorld, type Tool } from './render/world';
+import { loadSettings, type GraphicsSettings } from './settings';
 import { Hud, type CameraCmd, type ToastTone } from './ui/hud';
+import { MenuUI } from './ui/menu';
 
 interface GhostDebug {
   tool: Tool;
@@ -16,6 +18,17 @@ interface GhostDebug {
   valid: boolean;
   shown: boolean;
   reason?: string;
+}
+
+interface SettingsDebug extends GraphicsSettings {
+  fps: number;
+  renderFps: number;
+  generatedFrames: number;
+  frameGenActive: boolean;
+  menuOpen: boolean;
+  settingsOpen: boolean;
+  helpOpen: boolean;
+  runtime: ReturnType<GameWorld['getGraphicsProbe']>;
 }
 
 interface EmberDebug {
@@ -36,6 +49,7 @@ interface EmberDebug {
   rot(): Rot;
   select(id: string | null): void;
   setTool(tool: Tool | null): void;
+  settings(): SettingsDebug;
 }
 
 declare global {
@@ -47,7 +61,9 @@ declare global {
 const canvas = document.getElementById('scene') as HTMLCanvasElement;
 const engine = new TownEngine();
 const world = new GameWorld(canvas);
+let settings: GraphicsSettings = loadSettings();
 
+let inMenu = true;
 let tool: Tool | null = null;
 let rot: Rot = 0;
 let selectedId: string | null = null;
@@ -61,6 +77,149 @@ let hudAccum = 0;
 let ghostFrameSkip = 0;
 let booted = false;
 
+// ---------------------------------------------------------------- frame generation + FPS
+
+const fgOverlay = document.getElementById('fg-overlay') as HTMLCanvasElement;
+const fgOverlayCtx = fgOverlay.getContext('2d');
+const fpsCounter = document.getElementById('fps-counter') as HTMLElement;
+const EMPTY_KEYS = new Set<string>();
+
+interface FgBuf {
+  c: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+}
+
+function makeFgBuf(): FgBuf | null {
+  const c = document.createElement('canvas');
+  const ctx = c.getContext('2d');
+  return ctx ? { c, ctx } : null;
+}
+
+let fgPrev: FgBuf | null = makeFgBuf();
+let fgCur: FgBuf | null = makeFgBuf();
+let fgActive = false;
+/** 0: next presented tick renders 3D; 1: next presented tick presents a synthesized in-between frame. */
+let fgToggle = 0;
+let generatedFrames = 0;
+const presentTimes: number[] = [];
+const renderTimes: number[] = [];
+let lastFpsDomAt = 0;
+
+function pruneAndCount(times: number[], now: number): number {
+  while (times.length && times[0] < now - 1000) times.shift();
+  return times.length;
+}
+
+function updateFpsDom(now: number, force = false): void {
+  if (!force && now - lastFpsDomAt < 220) return;
+  lastFpsDomAt = now;
+  const fps = pruneAndCount(presentTimes, now);
+  const renderFps = pruneAndCount(renderTimes, now);
+  const fg = settings.frameGen === '2x' && fgActive;
+  fpsCounter.textContent = fg ? `${fps} FPS · ${renderFps} 3D · FG 2×` : `${fps} FPS`;
+  fpsCounter.title = fg
+    ? `Displayed frames: ${fps}/s · 3D renders: ${renderFps}/s · generated frames: ${generatedFrames}`
+    : `Displayed frames per second: ${fps}`;
+  fpsCounter.dataset.fps = String(fps);
+  fpsCounter.dataset.renderFps = String(renderFps);
+  fpsCounter.dataset.generated = String(generatedFrames);
+}
+
+/** Match the 2D overlay + scratch buffers to the WebGL drawing buffer and force the next tick to be a real render. */
+function syncFgSize(): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w <= 0 || h <= 0) return;
+  if (fgOverlay.width !== w || fgOverlay.height !== h) {
+    fgOverlay.width = w;
+    fgOverlay.height = h;
+  }
+  for (const b of [fgPrev, fgCur]) {
+    if (b && (b.c.width !== w || b.c.height !== h)) {
+      b.c.width = w;
+      b.c.height = h;
+    }
+  }
+  fgOverlay.hidden = true;
+  fgToggle = 0;
+}
+
+/** Copy the finished WebGL frame into the current 2D scratch buffer, making the previous buffer the new "prev". */
+function captureFrame(): void {
+  if (!fgPrev || !fgCur) return;
+  if (canvas.width <= 0 || canvas.height <= 0) return;
+  const swap = fgPrev;
+  fgPrev = fgCur;
+  fgCur = swap;
+  if (fgCur.c.width !== canvas.width || fgCur.c.height !== canvas.height) {
+    fgCur.c.width = canvas.width;
+    fgCur.c.height = canvas.height;
+  }
+  fgCur.ctx.globalAlpha = 1;
+  fgCur.ctx.globalCompositeOperation = 'copy';
+  fgCur.ctx.drawImage(canvas, 0, 0, fgCur.c.width, fgCur.c.height);
+  fgCur.ctx.globalCompositeOperation = 'source-over';
+}
+
+/** Blend the last two real 3D frames 50/50 onto the 2D overlay canvas. Returns false when a real render is needed. */
+function presentGeneratedFrame(): boolean {
+  if (!fgActive || !fgOverlayCtx || !fgPrev || !fgCur) return false;
+  const w = fgOverlay.width;
+  const h = fgOverlay.height;
+  if (w <= 0 || h <= 0) return false;
+  if (fgCur.c.width !== w || fgCur.c.height !== h || fgPrev.c.width !== w || fgPrev.c.height !== h) {
+    fgToggle = 0;
+    return false;
+  }
+  fgOverlayCtx.globalCompositeOperation = 'source-over';
+  fgOverlayCtx.globalAlpha = 1;
+  fgOverlayCtx.drawImage(fgPrev.c, 0, 0, w, h);
+  fgOverlayCtx.globalAlpha = 0.5;
+  fgOverlayCtx.drawImage(fgCur.c, 0, 0, w, h);
+  fgOverlayCtx.globalAlpha = 1;
+  fgOverlay.hidden = false;
+  generatedFrames++;
+  return true;
+}
+
+function applyGraphicsSettings(next: GraphicsSettings): void {
+  settings = next;
+  world.applyGraphics(settings);
+  syncFgSize();
+  fgActive = settings.frameGen === '2x' && !!fgPrev && !!fgCur && !!fgOverlayCtx;
+  if (!fgActive) {
+    fgOverlay.hidden = true;
+    fgToggle = 0;
+  }
+  fpsCounter.hidden = !settings.showFps;
+  if (settings.showFps) updateFpsDom(performance.now(), true);
+}
+
+/** Debug/manual renders: show the fresh WebGL frame and keep frame-gen buffers in step. */
+function renderImmediately(): void {
+  world.render();
+  renderTimes.push(performance.now());
+  if (settings.frameGen === '2x' && fgActive) {
+    captureFrame();
+    fgToggle = 1;
+  }
+  fgOverlay.hidden = true;
+}
+
+function startGame(): void {
+  if (!inMenu) return;
+  inMenu = false;
+  menu.hideStart();
+  // HUD was display:none behind the menu — let observers re-measure the top bar, ledger and dock
+  window.dispatchEvent(new Event('resize'));
+  world.cam.reset();
+  world.cam.settle();
+  keys.clear();
+  pointer.inside = false;
+  lastFrame = performance.now();
+  refreshHudNow();
+}
+
 const hud = new Hud({
   onSelectTool: (next) => setTool(next),
   onAddon: (id, addon) => handleAddon(id, addon),
@@ -73,6 +232,21 @@ const hud = new Hud({
     if (open) keys.clear();
   },
 });
+
+const menu = new MenuUI(
+  {
+    onPlay: () => startGame(),
+    onOpenHelp: () => {
+      keys.clear();
+      hud.openHelp();
+    },
+    onSettingsChange: (next) => applyGraphicsSettings(next),
+    getGpu: () => world.getGpuInfo(),
+  },
+  settings,
+);
+menu.setGpuInfo(world.getGpuInfo());
+applyGraphicsSettings(settings);
 
 // ---------------------------------------------------------------- HUD plumbing
 
@@ -439,21 +613,35 @@ canvas.addEventListener(
 window.addEventListener('keydown', (e) => {
   const tgt = e.target as HTMLElement | null;
   const tag = tgt?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (e.code === 'Escape') {
     if (hud.isHelpOpen()) {
       hud.closeHelp();
       return;
     }
+    if (menu.isSettingsOpen()) {
+      menu.closeSettings();
+      return;
+    }
+    if (inMenu) return;
     if (tool) setTool(null);
     else clearSelection();
     return;
   }
+  if (hud.isHelpOpen()) {
+    if (e.code === 'KeyH') hud.closeHelp();
+    return;
+  }
+  // while the start menu or options dialog is up, game hotkeys stay inactive
+  if (inMenu || menu.isSettingsOpen()) return;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (e.code === 'KeyH') {
     hud.toggleHelp();
     return;
   }
-  if (hud.isHelpOpen()) return;
+  if (e.code === 'KeyG') {
+    menu.openSettings();
+    return;
+  }
   if (e.code === 'Space') {
     e.preventDefault();
     handleSpeed(0);
@@ -488,6 +676,7 @@ window.addEventListener('blur', () => {
 
 window.addEventListener('resize', () => {
   world.resize();
+  syncFgSize();
 });
 
 // ---------------------------------------------------------------- debug hook
@@ -510,13 +699,13 @@ const debug: EmberDebug = {
     }
     drainSimEvents();
     refreshHudNow();
-    world.render();
+    renderImmediately();
     return engine.getSnapshot();
   },
   refresh(): void {
     world.sync(engine.buildings, engine.villagers);
     refreshHudNow();
-    world.render();
+    renderImmediately();
   },
   screenOfCell(gx: number, gz: number, y = 0.15): { x: number; y: number } {
     return world.cam.toScreen(gx + 0.5 - HALF_GRID, y, gz + 0.5 - HALF_GRID);
@@ -540,6 +729,20 @@ const debug: EmberDebug = {
   rot: () => rot,
   select: (id: string | null) => selectBuilding(id),
   setTool: (next: Tool | null) => setTool(next),
+  settings(): SettingsDebug {
+    const now = performance.now();
+    return {
+      ...settings,
+      fps: pruneAndCount(presentTimes, now),
+      renderFps: pruneAndCount(renderTimes, now),
+      generatedFrames,
+      frameGenActive: settings.frameGen === '2x' && fgActive,
+      menuOpen: inMenu,
+      settingsOpen: menu.isSettingsOpen(),
+      helpOpen: hud.isHelpOpen(),
+      runtime: world.getGraphicsProbe(),
+    };
+  },
 };
 
 window.__ember = debug;
@@ -547,34 +750,76 @@ window.__ember = debug;
 // ---------------------------------------------------------------- frame loop
 
 let lastFrame = performance.now();
+let lastPresentAt = -1000;
 
 function frame(now: number): void {
+  requestAnimationFrame(frame);
+
+  // frame-rate cap: skip display ticks until the next allowed presentation slot
+  if (settings.frameRateCap > 0) {
+    const minInterval = 1000 / settings.frameRateCap;
+    if (now - lastPresentAt < minInterval - 2) return;
+  }
+
   const dtReal = Math.min(0.1, Math.max(0, (now - lastFrame) / 1000));
   lastFrame = now;
   realTime += dtReal;
+  lastPresentAt = now;
 
-  world.cam.update(dtReal, keys);
-  engine.tick(dtReal);
-  const snap = engine.getSnapshot();
-  const simDt = snap.paused ? 0 : dtReal * snap.speed;
-  simTime += simDt;
+  if (inMenu) {
+    // The town stays frozen in time while the start menu is open, drifting slowly behind the card.
+    // On wide screens the card sits on the left, so the camera slides the town to the right of it.
+    const df = world.cam.getDefaultFraming();
+    const shift = window.innerWidth >= 1000 ? 5.0 : 0;
+    world.cam.tx = df.tx - shift * Math.cos(df.yaw);
+    world.cam.tz = df.tz + shift * Math.sin(df.yaw);
+    world.cam.yaw = df.yaw + Math.sin(realTime * 0.11) * 0.2;
+    world.cam.pitch = df.pitch + Math.sin(realTime * 0.07) * 0.035;
+    world.cam.dist = df.dist + Math.sin(realTime * 0.09) * 1.1;
+    world.cam.update(dtReal, EMPTY_KEYS);
+    world.sync(engine.buildings, engine.villagers);
+    world.update(0, dtReal, simTime, realTime);
+  } else {
+    world.cam.update(dtReal, keys);
+    engine.tick(dtReal);
+    const snap = engine.getSnapshot();
+    const simDt = snap.paused ? 0 : dtReal * snap.speed;
+    simTime += simDt;
 
-  world.sync(engine.buildings, engine.villagers);
-  world.update(simDt, dtReal, simTime, realTime);
-  drainSimEvents();
+    world.sync(engine.buildings, engine.villagers);
+    world.update(simDt, dtReal, simTime, realTime);
+    drainSimEvents();
 
-  if (tool && pointer.inside) {
-    ghostFrameSkip = (ghostFrameSkip + 1) % 3;
-    if (ghostFrameSkip === 0) computeGhost();
+    if (tool && pointer.inside) {
+      ghostFrameSkip = (ghostFrameSkip + 1) % 3;
+      if (ghostFrameSkip === 0) computeGhost();
+    }
+
+    hudAccum += dtReal;
+    if (hudAccum >= 0.12) {
+      hudAccum = 0;
+      refreshHudNow();
+    }
   }
 
-  hudAccum += dtReal;
-  if (hudAccum >= 0.12) {
-    hudAccum = 0;
-    refreshHudNow();
+  // present a real 3D render, or an in-between blended frame when Frame Generation 2× is on
+  const fgOn = settings.frameGen === '2x' && fgActive;
+  if (fgOn && fgToggle === 1 && presentGeneratedFrame()) {
+    fgToggle = 0;
+  } else {
+    world.render();
+    renderTimes.push(now);
+    if (fgOn) {
+      captureFrame();
+      fgOverlay.hidden = true;
+      fgToggle = 1;
+    } else {
+      if (!fgOverlay.hidden) fgOverlay.hidden = true;
+      fgToggle = 0;
+    }
   }
-
-  world.render();
+  presentTimes.push(now);
+  updateFpsDom(now);
 
   if (!booted) {
     booted = true;
@@ -585,7 +830,6 @@ function frame(now: number): void {
       window.setTimeout(() => boot?.remove(), 700);
     }, 220);
   }
-  requestAnimationFrame(frame);
 }
 
 refreshHudNow();
