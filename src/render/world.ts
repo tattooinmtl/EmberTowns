@@ -1,18 +1,35 @@
 import * as THREE from 'three';
-import { GRID, HALF_GRID, WELL_RADIUS } from '../sim/config';
+import {
+  GRID, HALF_GRID, MANOR_RADIUS, PARCEL_ORDER, WELL_RADIUS, ZONE_DEFS, isRoadType, parcelCell,
+} from '../sim/config';
 import { shadowMapSize, type GraphicsSettings, type ToneMappingMode } from '../settings';
 import { centerOfBuilding } from '../sim/engine';
-import type { Building, BuildingType, Rot, Villager } from '../sim/types';
+import type { Building, BuildingType, ParcelId, ResourceNode, Rot, Villager, ZoneCell, ZoneType } from '../sim/types';
 import { createAmbient, type AmbientHandle } from './ambient';
 import { MapCamera } from './camera';
 import { TrafficSystem } from './traffic';
 import { buildConnectorLayer } from './connectors';
 import { VillagerSystem, type LifeProbe } from './villagers';
-import { createBuildingModel, type ModelHandle } from './models';
-import { addBox, boxGeo } from './prims';
+import { createBuildingModel, createNodeModel, type ModelHandle, type NodeModelHandle } from './models';
+import { addBox, boxGeo, mat, planeGeo, PAL } from './prims';
 import { ROAD_N, ROAD_S, roadKind, roadMask } from './roadShape';
 
-export type Tool = BuildingType | 'demolish';
+export type ZoneTool =
+  | 'zone_residential' | 'zone_woodcutting' | 'zone_reforestation'
+  | 'zone_foraging' | 'zone_fishing' | 'zone_patrol' | 'zone_none';
+export type Tool = BuildingType | ZoneTool | 'demolish';
+
+export function isZoneTool(tool: Tool | null): tool is ZoneTool {
+  return !!tool && tool.startsWith('zone_');
+}
+
+export function zoneOfTool(tool: ZoneTool): ZoneType | 'none' {
+  return tool === 'zone_none' ? 'none' : (tool.slice(5) as ZoneType);
+}
+
+function isRoadTool(tool: Tool | null): tool is 'road' | 'paved_road' {
+  return tool === 'road' || tool === 'paved_road';
+}
 
 function threeToneMapping(mode: ToneMappingMode): THREE.ToneMapping {
   if (mode === 'reinhard') return THREE.ReinhardToneMapping;
@@ -50,12 +67,25 @@ export class GameWorld {
   private connectorSig = '';
   private connectorCount = 0;
   private readonly buildingsRoot = new THREE.Group();
+  private readonly zonesRoot = new THREE.Group();
+  private readonly nodesRoot = new THREE.Group();
+  private readonly frontierRoot = new THREE.Group();
   private readonly ghostLayer = new THREE.Group();
   private readonly overlayLayer = new THREE.Group();
   private readonly views = new Map<string, BuildingView>();
+  private readonly nodeViews = new Map<string, { type: ResourceNode['type']; root: THREE.Group; model: NodeModelHandle; node: ResourceNode }>();
   private buildingMap = new Map<string, Building>();
   private roadSig = '';
   private roadSet = new Set<string>();
+  private zoneSig = '';
+  private zoneMeshes = 0;
+  private zoneCellsCount = 0;
+  private readonly zoneMats = new Map<ZoneType, THREE.MeshBasicMaterial>();
+  private readonly zoneGhostMats = new Map<string, THREE.MeshBasicMaterial>();
+  private territorySig = '';
+  private lockedBands = 0;
+  private readonly frontierBandMat = new THREE.MeshBasicMaterial({ color: '#3d2c1c', transparent: true, opacity: 0.22, depthWrite: false, side: THREE.DoubleSide });
+  private parcelsState: Record<ParcelId, boolean> = { north: false, east: false, south: false, west: false };
 
   // ghost placement
   private ghostTool: Tool | null = null;
@@ -97,7 +127,10 @@ export class GameWorld {
     this.ambient = createAmbient(this.scene, this.renderer);
 
     this.scene.add(this.traffic.group);
+    this.scene.add(this.zonesRoot);
+    this.scene.add(this.frontierRoot);
     this.scene.add(this.connectors);
+    this.scene.add(this.nodesRoot);
     this.scene.add(this.buildingsRoot);
     this.scene.add(this.villagers.group);
     this.scene.add(this.ghostLayer);
@@ -209,7 +242,7 @@ export class GameWorld {
 
   sync(buildings: Building[], villagers: Villager[] = []): void {
     this.roadSet = new Set<string>();
-    for (const b of buildings) if (b.type === 'road') this.roadSet.add(b.gx + ',' + b.gz);
+    for (const b of buildings) if (isRoadType(b.type)) this.roadSet.add(b.gx + ',' + b.gz);
     const alive = new Set<string>();
     for (const b of buildings) {
       alive.add(b.id);
@@ -224,18 +257,18 @@ export class GameWorld {
     }
     this.buildingMap = new Map(buildings.map((b) => [b.id, b]));
 
-    const roads = buildings.filter((b) => b.type === 'road').map((b) => b.gx + ',' + b.gz).join('|');
+    const roads = buildings.filter((b) => isRoadType(b.type)).map((b) => b.type + ':' + b.gx + ',' + b.gz).join('|');
     if (roads !== this.roadSig) {
       this.roadSig = roads;
-      this.traffic.sync(buildings.filter((b) => b.type === 'road').map((b) => ({ x: b.gx, z: b.gz })));
+      this.traffic.sync(buildings.filter((b) => isRoadType(b.type)).map((b) => ({ x: b.gx, z: b.gz })));
       // re-shape every road tile whose neighbour mask changed (straight -> T, T -> cross, ...)
       for (const [id, v] of this.views) {
-        if (v.type !== 'road') continue;
+        if (!isRoadType(v.type)) continue;
         const b = this.buildingMap.get(id);
         if (!b) continue;
         const mask = this.roadMaskAt(b.gx, b.gz);
         if (mask === v.variant) continue;
-        const model = createBuildingModel('road', this.seedFor(b), mask);
+        const model = createBuildingModel(v.type, this.seedFor(b), mask);
         v.root.remove(v.model.group);
         v.model.dispose?.();
         v.root.add(model.group);
@@ -269,7 +302,7 @@ export class GameWorld {
   }
 
   private addView(b: Building): void {
-    const isRoad = b.type === 'road';
+    const isRoad = isRoadType(b.type);
     const variant = isRoad ? this.roadMaskAt(b.gx, b.gz) : -1;
     const model = createBuildingModel(b.type, this.seedFor(b), variant);
     const root = new THREE.Group();
@@ -285,6 +318,94 @@ export class GameWorld {
 
   updateBuildingState(): void {
     // views read the live Building objects each frame
+  }
+
+  // ------------------------------------------------------------ resource nodes, zones, territory
+
+  private seedForNode(n: Pick<ResourceNode, 'gx' | 'gz' | 'type'>): number {
+    return (Math.abs(Math.imul(n.gx + 7, 73856093) ^ Math.imul(n.gz + 11, 19349663) ^ Math.imul(n.type.length + 3, 83492791)) % 99991) + 1;
+  }
+
+  /** Create / remove node visuals so they match the engine's node list (nodes are 1-tile decorations, not in views). */
+  syncNodes(nodes: ResourceNode[]): void {
+    const live = new Map(nodes.map((n) => [n.id, n]));
+    for (const [id, v] of [...this.nodeViews]) {
+      const n = live.get(id);
+      if (!n || n.gx !== v.node.gx || n.gz !== v.node.gz || n.type !== v.node.type) {
+        this.nodesRoot.remove(v.root);
+        this.nodeViews.delete(id);
+      }
+    }
+    for (const n of nodes) {
+      const existing = this.nodeViews.get(n.id);
+      if (existing) {
+        existing.node = n;
+        continue;
+      }
+      const model = createNodeModel(n.type, this.seedForNode(n));
+      const root = new THREE.Group();
+      root.position.set(n.gx + 0.5 - HALF_GRID, 0.02, n.gz + 0.5 - HALF_GRID);
+      root.add(model.group);
+      root.userData.nodeId = n.id;
+      this.nodesRoot.add(root);
+      this.nodeViews.set(n.id, { type: n.type, root, model, node: n });
+    }
+  }
+
+  /** Render painted zone cells as translucent coloured quads on the ground. */
+  syncZones(cells: ZoneCell[]): void {
+    const sig = cells.map((c) => c.x + ',' + c.z + ':' + c.zone).join('|');
+    this.zoneCellsCount = cells.length;
+    if (sig === this.zoneSig) return;
+    this.zoneSig = sig;
+    this.zonesRoot.clear();
+    const geo = planeGeo(0.9, 0.9);
+    for (const c of cells) {
+      let m = this.zoneMats.get(c.zone);
+      if (!m) {
+        m = new THREE.MeshBasicMaterial({ color: ZONE_DEFS[c.zone].color, transparent: true, opacity: 0.42, depthWrite: false, side: THREE.DoubleSide });
+        this.zoneMats.set(c.zone, m);
+      }
+      const quad = new THREE.Mesh(geo, m);
+      quad.rotation.x = -Math.PI / 2;
+      quad.position.set(c.x + 0.5 - HALF_GRID, 0.042, c.z + 0.5 - HALF_GRID);
+      quad.renderOrder = 1;
+      this.zonesRoot.add(quad);
+    }
+    this.zoneMeshes = cells.length;
+  }
+
+  /** Show a darkened survey band with wooden stakes along every rim parcel that is not surveyed yet. */
+  syncTerritory(parcels: Record<ParcelId, boolean>): void {
+    this.parcelsState = { ...parcels };
+    const sig = PARCEL_ORDER.map((p) => (parcels[p] ? '1' : '0')).join('');
+    if (sig === this.territorySig) return;
+    this.territorySig = sig;
+    this.frontierRoot.clear();
+    this.lockedBands = 0;
+    for (const id of PARCEL_ORDER) {
+      if (parcels[id]) continue;
+      this.lockedBands++;
+      const [mx, mz] = parcelCell(id, GRID / 2 - 0.5);
+      const bandGeo = id === 'north' || id === 'south' ? planeGeo(GRID, 1) : planeGeo(1, GRID);
+      const band = new THREE.Mesh(bandGeo, this.frontierBandMat);
+      band.rotation.x = -Math.PI / 2;
+      band.position.set(mx + 0.5 - HALF_GRID, 0.034, mz + 0.5 - HALF_GRID);
+      band.renderOrder = 1;
+      this.frontierRoot.add(band);
+      for (let k = 2; k < GRID; k += 6) {
+        const [sx, sz] = parcelCell(id, k);
+        const x = sx + 0.5 - HALF_GRID;
+        const z = sz + 0.5 - HALF_GRID;
+        const post = new THREE.Mesh(boxGeo(0.08, 0.5, 0.08), mat(PAL.woodDark));
+        post.position.set(x, 0.3, z);
+        post.castShadow = true;
+        this.frontierRoot.add(post);
+        const cap = new THREE.Mesh(boxGeo(0.17, 0.07, 0.17), mat(PAL.woodLight));
+        cap.position.set(x, 0.57, z);
+        this.frontierRoot.add(cap);
+      }
+    }
   }
 
   // ------------------------------------------------------------ ghost
@@ -308,14 +429,41 @@ export class GameWorld {
       root.visible = false;
       this.ghostLayer.add(root);
     } else {
-      this.buildGhostModel(tool, tool === 'road' ? ROAD_N | ROAD_S : -1);
+      this.buildGhostModel(tool, isRoadTool(tool) ? ROAD_N | ROAD_S : -1);
     }
     this.refreshCoverage();
   }
 
-  /** Build (or rebuild) the translucent ghost preview for a building type and shape variant. */
-  private buildGhostModel(tool: BuildingType, variant: number): void {
-    const model = createBuildingModel(tool, 4242 + tool.length * 17, variant);
+  /** Cached translucent colour used by the zone brush ghost. */
+  private zoneGhostMat(zone: ZoneType | 'none'): THREE.MeshBasicMaterial {
+    let m = this.zoneGhostMats.get(zone);
+    if (!m) {
+      m = new THREE.MeshBasicMaterial({
+        color: zone === 'none' ? '#f2e7cf' : ZONE_DEFS[zone].color,
+        transparent: true, opacity: 0.62, depthWrite: false, side: THREE.DoubleSide,
+      });
+      this.zoneGhostMats.set(zone, m);
+    }
+    return m;
+  }
+
+  /** Build (or rebuild) the translucent ghost preview for a building type and shape variant (or a flat zone-brush quad). */
+  private buildGhostModel(tool: Tool, variant: number): void {
+    if (isZoneTool(tool)) {
+      const quad = new THREE.Mesh(planeGeo(0.94, 0.94), this.zoneGhostMat(zoneOfTool(tool)));
+      quad.rotation.x = -Math.PI / 2;
+      quad.renderOrder = 5;
+      const root = new THREE.Group();
+      root.add(quad);
+      root.visible = false;
+      this.ghostModel = null;
+      this.ghostVariant = -1;
+      this.ghostMeshes = [quad];
+      this.ghostRoot = root;
+      this.ghostLayer.add(root);
+      return;
+    }
+    const model = createBuildingModel(tool as BuildingType, 4242 + tool.length * 17, variant);
     this.ghostModel = model;
     this.ghostVariant = variant;
     const hide = (o: THREE.Object3D): void => {
@@ -376,26 +524,34 @@ export class GameWorld {
       box.scale.set(update.w * 0.96, 0.9, update.d * 0.96);
       box.position.y = 0.45;
       this.ghostRoot.visible = true;
+    } else if (isZoneTool(this.ghostTool)) {
+      // flat brush quad sitting on the hovered cell
+      this.ghostRoot.position.set(update.gx + 0.5 - HALF_GRID, 0.075, update.gz + 0.5 - HALF_GRID);
+      this.ghostRoot.rotation.y = 0;
+      const quad = this.ghostMeshes[0];
+      quad.material = update.valid ? this.zoneGhostMat(zoneOfTool(this.ghostTool)) : this.ghostMatInvalid;
+      this.ghostRoot.visible = true;
     } else {
-      // the road ghost previews the junction shape it would become against the existing roads
-      if (this.ghostTool === 'road') {
+      // road ghosts preview the junction shape they would become against the existing roads
+      if (isRoadTool(this.ghostTool)) {
         const mask = this.roadMaskAt(update.gx, update.gz);
         if (mask !== this.ghostVariant) {
           this.discardGhostModel();
-          this.buildGhostModel('road', mask);
+          this.buildGhostModel(this.ghostTool, mask);
         }
       }
       if (this.ghostRoot) {
         this.ghostRoot.position.set(cx, 0.03, cz);
-        this.ghostRoot.rotation.y = this.ghostTool === 'road' ? 0 : (update.rot * Math.PI) / 2;
+        this.ghostRoot.rotation.y = isRoadTool(this.ghostTool) ? 0 : (update.rot * Math.PI) / 2;
         const m = update.valid ? this.ghostMatValid : this.ghostMatInvalid;
         for (const mesh of this.ghostMeshes) mesh.material = m;
         this.ghostRoot.visible = true;
       }
     }
     this.ghostShown = true;
-    if (this.ghostTool === 'well') {
+    if (this.ghostTool === 'well' || this.ghostTool === 'manor') {
       this.coverageGroup.position.set(cx, 0, cz);
+      this.coverageGroup.scale.setScalar((this.ghostTool === 'manor' ? MANOR_RADIUS : WELL_RADIUS) / WELL_RADIUS);
       this.coverageGroup.visible = true;
     } else {
       this.refreshCoverage();
@@ -403,14 +559,18 @@ export class GameWorld {
   }
 
   private refreshCoverage(): void {
-    if (this.ghostTool === 'well' && this.ghostShown && this.ghostRoot) {
+    if ((this.ghostTool === 'well' || this.ghostTool === 'manor') && this.ghostShown && this.ghostRoot) {
+      const radius = this.ghostTool === 'manor' ? MANOR_RADIUS : WELL_RADIUS;
       this.coverageGroup.position.set(this.ghostRoot.position.x, 0, this.ghostRoot.position.z);
+      this.coverageGroup.scale.setScalar(radius / WELL_RADIUS);
       this.coverageGroup.visible = true;
       return;
     }
-    if (this.selected && this.selected.type === 'well') {
+    if (this.selected && (this.selected.type === 'well' || this.selected.type === 'manor')) {
       const c = centerOfBuilding(this.selected);
+      const radius = this.selected.type === 'manor' ? MANOR_RADIUS : WELL_RADIUS;
       this.coverageGroup.position.set(c.x, 0, c.z);
+      this.coverageGroup.scale.setScalar(radius / WELL_RADIUS);
       this.coverageGroup.visible = true;
     } else {
       this.coverageGroup.visible = false;
@@ -478,7 +638,8 @@ export class GameWorld {
     if (!p) return null;
     const gx = Math.floor(p.x + HALF_GRID);
     const gz = Math.floor(p.z + HALF_GRID);
-    if (gx < 0 || gz < 0 || gx >= GRID || gz >= GRID) return null;
+    // include the 1-cell rim around the island so surveyable parcel cells can be hovered and clicked
+    if (gx < -1 || gz < -1 || gx > GRID || gz > GRID) return null;
     return { gx, gz };
   }
 
@@ -492,6 +653,7 @@ export class GameWorld {
       const b = this.buildingMap.get(id) ?? null;
       v.model.update(dtSim, b, simTime);
     }
+    for (const v of this.nodeViews.values()) v.model.update(dtSim, simTime, v.node);
     this.selMat.opacity = 0.72 + 0.23 * Math.sin(realTime * 5.2);
     this.covRingMat.opacity = 0.75 + 0.2 * Math.sin(realTime * 3.2);
   }
@@ -500,13 +662,36 @@ export class GameWorld {
     this.renderer.render(this.scene, this.cam.camera);
   }
 
-  getProbes(): { views: Record<string, Record<string, number | string | boolean>>; traffic: { x: number; z: number; visible: number }; connectors: { count: number }; life: LifeProbe; viewCount: number; ghostVisible: boolean; ghost: { visible: boolean; roadMask: number | null; roadKind: string | null }; coverageVisible: boolean; selected: string | null } {
+  getProbes(): {
+    views: Record<string, Record<string, number | string | boolean>>;
+    traffic: { x: number; z: number; visible: number };
+    connectors: { count: number };
+    life: LifeProbe;
+    viewCount: number;
+    ghostVisible: boolean;
+    ghost: { visible: boolean; roadMask: number | null; roadKind: string | null; tool: string | null };
+    coverageVisible: boolean;
+    coverageRadius: number | null;
+    selected: string | null;
+    nodes: { count: number; visuals: number; types: Record<string, number>; fishRipple: number | null };
+    zones: { cells: number; rendered: number };
+    territory: { parcels: Record<string, boolean>; lockedBands: number };
+  } {
     const views: Record<string, Record<string, number | string | boolean>> = {};
     for (const [id, v] of this.views) {
       views[id] = { type: v.type, ...(v.model.probe?.() ?? {}) };
     }
     // shape variant of the translucent road ghost currently on screen (null when no road ghost is shown)
-    const ghostRoadMask = this.ghostTool === 'road' && this.ghostShown && this.ghostRoot ? this.ghostVariant : null;
+    const ghostRoadMask = isRoadTool(this.ghostTool) && this.ghostShown && this.ghostRoot ? this.ghostVariant : null;
+    const nodeTypes: Record<string, number> = {};
+    let fishRipple: number | null = null;
+    for (const v of this.nodeViews.values()) {
+      nodeTypes[v.type] = (nodeTypes[v.type] ?? 0) + 1;
+      if (v.type === 'fish' && fishRipple === null) {
+        const p = v.model.probe?.();
+        if (p && typeof p.ripple === 'number') fishRipple = p.ripple;
+      }
+    }
     return {
       views,
       traffic: this.traffic.probe(),
@@ -514,9 +699,13 @@ export class GameWorld {
       life: this.villagers.probe(),
       viewCount: this.views.size,
       ghostVisible: this.ghostShown,
-      ghost: { visible: this.ghostShown, roadMask: ghostRoadMask, roadKind: ghostRoadMask === null ? null : roadKind(ghostRoadMask) },
+      ghost: { visible: this.ghostShown, roadMask: ghostRoadMask, roadKind: ghostRoadMask === null ? null : roadKind(ghostRoadMask), tool: this.ghostTool },
       coverageVisible: this.coverageGroup.visible,
+      coverageRadius: this.coverageGroup.visible ? Math.round(this.coverageGroup.scale.x * WELL_RADIUS * 100) / 100 : null,
       selected: this.selected?.id ?? null,
+      nodes: { count: this.nodeViews.size, visuals: this.nodeViews.size, types: nodeTypes, fishRipple },
+      zones: { cells: this.zoneCellsCount, rendered: this.zoneMeshes },
+      territory: { parcels: { ...this.parcelsState }, lockedBands: this.lockedBands },
     };
   }
 }

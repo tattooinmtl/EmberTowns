@@ -1,20 +1,23 @@
 import {
-  ADDONS, ADDON_ORDER, BAKERY_MODE_LABEL, BUILDING_DEFS, BUILD_ORDER, CATEGORIES, DEMOLISH_REFUND,
-  FARM_CYCLES, FARMS, FIELD_CYCLE, HOUSE_CAPACITY, MARKETS, MILL_CYCLE, PARK_BENCHES, PARK_BENCH_SEATS,
-  PARK_GROW_BONUS, RESOURCES, RES_BY_KEY, SCHOOL_GROW_BONUS, SCHOOL_SEATS, SCHOOL_TAX_BONUS,
-  SLAUGHTER_CYCLE, STORAGE_CAP, TAX_CYCLE, TAX_PER_POP, WELL_RADIUS, marketPrice,
+  ADDONS, ADDON_ORDER, BAKERY_CYCLE, BAKERY_MODE_LABEL, BUILDING_DEFS, BUILD_ORDER, CAMP_RADIUS, CAMP_ZONE_RADIUS,
+  CATEGORIES, DEMOLISH_REFUND, FARM_CYCLES, FARMS, FIELD_CYCLE, FORESTER_PLANT_CYCLE, FORESTER_SMALL_RADIUS,
+  HOUSE_CAPACITY, MANOR_GROW_BONUS, MANOR_RADIUS, MANOR_TAX_BONUS, MARKETS, MILL_CYCLE, NODE_DEFS, PARCEL_DEFS,
+  PARCEL_ORDER, PARK_BENCHES, PARK_BENCH_SEATS, PARK_GROW_BONUS, PAVED_ROAD_GROW_BONUS, RESOURCES, RES_BY_KEY,
+  SCHOOL_GROW_BONUS, SCHOOL_SEATS, SCHOOL_TAX_BONUS, SLAUGHTER_CYCLE, STORAGE_CAP, TAX_CYCLE, TAX_PER_POP,
+  WELL_RADIUS, ZONE_DEFS, ZONE_ORDER, marketPrice,
 } from '../sim/config';
 import { buildingsCoveredByWell } from '../sim/engine';
 import type {
-  AddonType, BakeryMode, Building, BuildingType, CategoryId, ResourceKey, Snapshot,
+  AddonType, BakeryMode, Building, BuildingType, CategoryId, ParcelId, ResourceKey, Snapshot, ZoneType,
 } from '../sim/types';
-import type { Tool } from '../render/world';
+import { isZoneTool, zoneOfTool, type Tool } from '../render/world';
 
 export type CameraCmd = 'rotl' | 'rotr' | 'zoomin' | 'zoomout' | 'home';
 export type ToastTone = 'info' | 'ok' | 'warn' | 'goal';
 
 export interface HudCallbacks {
   onSelectTool(tool: Tool | null): void;
+  onBuyParcel(id: ParcelId): void;
   onAddon(id: string, addon: AddonType): void;
   onBakeryMode(id: string, mode: BakeryMode): void;
   onDemolish(id: string): void;
@@ -168,6 +171,30 @@ export class Hud {
       `</button>`;
   }
 
+  private zoneCardHtml(z: ZoneType): string {
+    const def = ZONE_DEFS[z];
+    return `<button class='build-card card-zone' data-type='zone_${z}' data-zone='${z}' style='--zone-color:${def.color}' title='${esc(def.name)} zone — ${esc(def.desc)}'>` +
+      `<span class='card-ico'>${def.icon}</span>` +
+      `<span class='card-name'>${esc(def.name)}</span>` +
+      `<span class='card-meta'><span class='card-cost'><span class='zone-dot'></span>Brush</span><span class='card-size'>1×1</span></span>` +
+      `</button>`;
+  }
+
+  private clearZoneCardHtml(): string {
+    return `<button class='build-card card-zone card-zone-clear' data-type='zone_none' title='Clear Zone — click or drag to erase painted zones; houses, camps and fields you built stay.'>` +
+      `<span class='card-ico'>🧽</span><span class='card-name'>Clear Zone</span>` +
+      `<span class='card-meta'><span class='card-cost'>Brush</span><span class='card-size'>1×1</span></span></button>`;
+  }
+
+  private parcelCardHtml(id: ParcelId): string {
+    const def = PARCEL_DEFS[id];
+    return `<button class='build-card card-parcel' data-parcel='${id}' title='${esc(def.name)} — ${esc(def.desc)}'>` +
+      `<span class='card-ico'>${def.icon}</span>` +
+      `<span class='card-name'>${esc(def.name)}</span>` +
+      `<span class='card-meta'><span class='card-cost'>🪙 ${def.cost}</span><span class='card-size'>+28 tiles</span></span>` +
+      `</button>`;
+  }
+
   private demolishCardHtml(): string {
     return `<button class='build-card card-demolish' data-type='demolish' title='Demolish — click a building to remove it (hotkey X). Refunds 40% of the build cost.'>` +
       `<span class='card-ico'>🔨</span>` +
@@ -186,6 +213,10 @@ export class Hud {
     this.dockCards.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLElement>('.build-card');
       if (!btn || btn.classList.contains('is-built')) return;
+      if (btn.dataset.parcel) {
+        this.cb.onBuyParcel(btn.dataset.parcel as ParcelId);
+        return;
+      }
       const type = btn.dataset.type as Tool | undefined;
       if (!type) return;
       const next: Tool | null = this.activeTool === type ? null : type;
@@ -253,6 +284,21 @@ export class Hud {
       tab.classList.toggle('is-active', on);
       tab.setAttribute('aria-selected', on ? 'true' : 'false');
     }
+    if (cat === 'zones') {
+      this.dockCards.innerHTML =
+        ZONE_ORDER.map((z) => this.zoneCardHtml(z)).join('') +
+        `<div class='card-sep' aria-hidden='true'></div>` +
+        this.clearZoneCardHtml() +
+        `<div class='card-sep' aria-hidden='true'></div>` +
+        this.demolishCardHtml();
+      this.applyToolClasses();
+      return;
+    }
+    if (cat === 'land') {
+      this.dockCards.innerHTML = PARCEL_ORDER.map((p) => this.parcelCardHtml(p)).join('');
+      this.applyToolClasses();
+      return;
+    }
     const types = BUILD_ORDER.filter((t) => BUILDING_DEFS[t].category === cat);
     this.dockCards.innerHTML =
       types.map((t) => this.cardHtml(t)).join('') +
@@ -271,6 +317,15 @@ export class Hud {
     }
     if (tool === 'demolish') {
       this.hint.innerHTML = `<b>🔨 Demolish</b><span class='sep'>·</span>Click a building to remove it<span class='sep'>·</span>Right-click to cancel`;
+    } else if (isZoneTool(tool)) {
+      if (tool === 'zone_none') {
+        this.hint.innerHTML = `<b>🧽 Clear Zone</b><span class='sep'>·</span>Click or drag to erase painted zones<span class='sep'>·</span>Right-click to cancel`;
+      } else {
+        const zdef = ZONE_DEFS[zoneOfTool(tool) as ZoneType];
+        this.hint.innerHTML = `<b>${zdef.icon} ${esc(zdef.name)} zone</b><span class='sep'>·</span>${esc(zdef.desc)}<span class='sep'>·</span>Click or drag to paint<span class='sep'>·</span>Right-click to cancel`;
+      }
+    } else if (tool === 'paved_road') {
+      this.hint.innerHTML = `<b>🛤️ Paved Road</b><span class='sep'>·</span>Click or drag to pave (🪙 ${BUILDING_DEFS.paved_road.cost})<span class='sep'>·</span>Auto-shapes junctions with dirt and paved neighbours · houses linked to it grow 10% faster<span class='sep'>·</span>Right-click to cancel`;
     } else if (tool === 'road') {
       this.hint.innerHTML = `<b>🛣️ Dirt Road</b><span class='sep'>·</span>Click or drag to paint<span class='sep'>·</span>Paint up to a building to connect it — or place a building beside a road<span class='sep'>·</span>Right-click to cancel`;
     } else {
@@ -366,9 +421,19 @@ export class Hud {
     for (const b of snap.buildings) {
       if (BUILDING_DEFS[b.type].unique) builtUnique.add(b.type);
     }
+    for (const card of this.dockCards.querySelectorAll<HTMLElement>('.card-parcel')) {
+      const id = card.dataset.parcel as ParcelId;
+      const def = PARCEL_DEFS[id];
+      if (!def) continue;
+      const owned = !!snap.parcels[id];
+      card.classList.toggle('is-built', owned);
+      card.classList.toggle('cant-afford', !owned && snap.coins < def.cost);
+      const costEl = card.querySelector<HTMLElement>('.card-cost');
+      if (costEl) costEl.textContent = owned ? 'Surveyed ✓' : `🪙 ${def.cost}`;
+    }
     for (const card of this.dockCards.querySelectorAll<HTMLElement>('.build-card')) {
       const type = card.dataset.type as Tool | undefined;
-      if (!type || type === 'demolish') continue;
+      if (!type || type === 'demolish' || isZoneTool(type)) continue;
       const def = BUILDING_DEFS[type];
       const built = !!def.unique && builtUnique.has(type);
       card.classList.toggle('is-built', built);
@@ -435,7 +500,10 @@ export class Hud {
       default: sig = MARKET_TYPES.includes(b.type) ? `${b.totalSold}|${b.income}` : '';
     }
     const covered = b.type === 'well' ? buildingsCoveredByWell(snap.buildings, b).map((o) => o.id).join(',') : '';
-    return [b.id, b.type, b.addon, b.bakeryMode, b.tone, b.recipe, b.supplied, covered, addonAfford, sig, Math.round(b.staff * 20)].join('|');
+    return [
+      b.id, b.type, b.addon, b.bakeryMode, b.tone, b.recipe, b.supplied, covered, addonAfford, sig, Math.round(b.staff * 20),
+      b.pavedRoad ? 'p' : '-', snap.manor.houseIds.join(','), snap.nodes.length, snap.zoneCounts.residential, snap.zoneCounts.reforestation,
+    ].join('|');
   }
 
   private buildInspectorHtml(snap: Snapshot, b: Building): string {
@@ -492,8 +560,10 @@ export class Hud {
         const kids = folk.filter((v) => v.age === 'child').length;
         out.push({ k: 'Residents', v: `${b.residents} / ${HOUSE_CAPACITY}`, cls: b.residents > 0 ? 'good' : 'bad' });
         if (folk.length > 0) out.push({ k: 'Villagers', v: `${folk.length - kids} adults · ${kids} children` });
-        out.push({ k: 'Road', v: b.roadOk ? 'Connected' : 'Missing road', cls: b.roadOk ? 'good' : 'bad' });
+        out.push({ k: 'Road', v: b.roadOk ? (b.pavedRoad ? `Connected — paved (+${Math.round(PAVED_ROAD_GROW_BONUS * 100)}% growth)` : 'Connected — dirt') : 'Missing road', cls: b.roadOk ? 'good' : 'bad' });
         out.push({ k: 'Water', v: b.waterOk ? 'Covered by well' : 'No well coverage', cls: b.waterOk ? 'good' : 'bad' });
+        if (snap.manor.houseIds.includes(b.id)) out.push({ k: 'Manor', v: `In influence (+${Math.round(MANOR_GROW_BONUS * 100)}% growth)`, cls: 'gold' });
+        if (b.zoned) out.push({ k: 'Zone', v: 'Raised by a Residential zone' });
         out.push({ k: 'Yard', v: b.addon === 'none' ? 'None yet' : ADDONS[b.addon].name, cls: b.addon === 'none' ? undefined : 'gold' });
         return out;
       }
@@ -507,6 +577,41 @@ export class Hud {
       case 'wall':
       case 'gatehouse':
         return [{ k: 'Footprint', v: `${def.w} × ${def.d} tiles` }];
+      case 'paved_road':
+        return [
+          { k: 'Footprint', v: '1 × 1 tiles' },
+          { k: 'Link bonus', v: `Houses linked to a paved road grow +${Math.round(PAVED_ROAD_GROW_BONUS * 100)}% faster`, cls: 'gold', wide: true },
+        ];
+      case 'lumber_camp':
+      case 'stonecutter_camp':
+      case 'gathering_hut':
+      case 'fishing_hut': {
+        const nodeType = b.type === 'lumber_camp' ? 'forest' : b.type === 'stonecutter_camp' ? 'stone' : b.type === 'gathering_hut' ? 'berries' : 'fish';
+        const nd = NODE_DEFS[nodeType];
+        const zone = nodeType === 'forest' ? 'Woodcutting' : nodeType === 'berries' ? 'Foraging' : nodeType === 'fish' ? 'Fishing' : null;
+        out.push({ k: 'Produces', v: `${nd.yield} ${RES_BY_KEY[nd.resource].name.toLowerCase()} / ${nd.cycle}s`, cls: 'gold' });
+        out.push({ k: 'Stored', v: `${Math.floor(res[nd.resource])} / ${cap}`, cls: res[nd.resource] >= cap ? 'bad' : undefined });
+        out.push({ k: 'Work radius', v: zone ? `${CAMP_RADIUS} tiles · ${zone} zone ${CAMP_ZONE_RADIUS}` : `${CAMP_RADIUS} tiles`, wide: true });
+        const left = snap.nodes.filter((n) => n.type === nodeType).length;
+        out.push({ k: `${nd.name} sites`, v: `${left} on the island` });
+        if (nd.regrowEvery > 0) out.push({ k: 'Regrows', v: `1 every ${nd.regrowEvery}s` });
+        break;
+      }
+      case 'forester_camp': {
+        const forests = snap.nodes.filter((n) => n.type === 'forest').length;
+        out.push({ k: 'Plants', v: `1 forest node / ${FORESTER_PLANT_CYCLE}s`, cls: 'gold' });
+        out.push({ k: 'Work area', v: `Reforestation zone ${CAMP_ZONE_RADIUS} tiles · or ${FORESTER_SMALL_RADIUS} tiles around camp`, wide: true });
+        out.push({ k: 'Trees planted', v: `${b.cycles}` });
+        out.push({ k: 'Forest sites', v: `${forests} on the island` });
+        break;
+      }
+      case 'manor': {
+        out.push({ k: 'Influence', v: `Radius ${MANOR_RADIUS} tiles`, cls: 'gold' });
+        out.push({ k: 'Houses in influence', v: `${snap.manor.houses}`, cls: snap.manor.houses > 0 ? 'good' : undefined });
+        out.push({ k: 'Growth bonus', v: `+${Math.round(MANOR_GROW_BONUS * 100)}% for houses in influence` });
+        out.push({ k: 'Tax bonus', v: `+${snap.manor.houses * MANOR_TAX_BONUS} coins each tax collection` });
+        break;
+      }
       case 'town_hall': {
         const tax = Math.max(1, Math.round(snap.pop * TAX_PER_POP)) + snap.pupils * SCHOOL_TAX_BONUS;
         out.push({ k: 'Next tax', v: `+${tax} coins / ${TAX_CYCLE}s`, cls: 'gold' });

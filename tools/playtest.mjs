@@ -19,6 +19,8 @@ const FOOT = {
   wheat_field: [3, 2], barley_field: [3, 2], well: [1, 1], mill: [2, 2], bakery: [2, 2], storage: [2, 2],
   sheep_farm: [3, 3], cattle_farm: [3, 3], pig_farm: [3, 3], slaughterhouse: [2, 2],
   general_store: [2, 2], meat_market: [2, 2], street_vendor: [1, 1], community_market: [3, 2],
+  // Phase 1: paved roads, extraction camps and the Manor House monument
+  paved_road: [1, 1], lumber_camp: [2, 2], stonecutter_camp: [2, 2], forester_camp: [2, 2], gathering_hut: [2, 2], fishing_hut: [2, 2], manor: [3, 3],
 };
 const CAT_OF = {
   wheat_field: 'farming', barley_field: 'farming', well: 'farming',
@@ -26,8 +28,12 @@ const CAT_OF = {
   sheep_farm: 'livestock', cattle_farm: 'livestock', pig_farm: 'livestock', slaughterhouse: 'livestock',
   general_store: 'markets', meat_market: 'markets', street_vendor: 'markets', community_market: 'markets',
   house: 'town', town_hall: 'town', school: 'town', park: 'town', road: 'roads', wall: 'roads', gatehouse: 'roads',
+  paved_road: 'roads', manor: 'town',
+  lumber_camp: 'extraction', stonecutter_camp: 'extraction', forester_camp: 'extraction', gathering_hut: 'extraction', fishing_hut: 'extraction',
 };
 const ALL_TYPES = Object.keys(FOOT);
+// the original 21 types built by the showcase town (Phase 1 types are built and checked in section 13)
+const SHOWCASE_TYPES = ALL_TYPES.filter((t) => !['paved_road', 'lumber_camp', 'stonecutter_camp', 'forester_camp', 'gathering_hut', 'fishing_hut', 'manor'].includes(t));
 
 const report = {
   startedAt: new Date().toISOString(), checks: [], screenshots: [], animation: {}, resourcesAfterChain: null,
@@ -55,6 +61,16 @@ const roadProbeOf = (pr, s, gx, gz) => {
 // independent neighbour-mask calculation used to verify the ghost preview against the snapshot
 const roadMaskFromSnap = (s, gx, gz) => {
   const has = (x, z) => s.buildings.some((b) => b.type === 'road' && b.gx === x && b.gz === z);
+  return (has(gx, gz - 1) ? 1 : 0) | (has(gx + 1, gz) ? 2 : 0) | (has(gx, gz + 1) ? 4 : 0) | (has(gx - 1, gz) ? 8 : 0);
+};
+// paved-road aware variants (dirt and paved roads share one junction network)
+const roadProbeAnyOf = (pr, s, gx, gz) => {
+  const b = s.buildings.find((x) => (x.type === 'road' || x.type === 'paved_road') && x.gx === gx && x.gz === gz);
+  const v = b ? pr.views[b.id] : undefined;
+  return v ? { type: b.type, kind: v.roadKind, mask: v.roadMask } : null;
+};
+const roadMaskAnyFromSnap = (s, gx, gz) => {
+  const has = (x, z) => s.buildings.some((b) => (b.type === 'road' || b.type === 'paved_road') && b.gx === x && b.gz === z);
   return (has(gx, gz - 1) ? 1 : 0) | (has(gx + 1, gz) ? 2 : 0) | (has(gx, gz + 1) ? 4 : 0) | (has(gx - 1, gz) ? 8 : 0);
 };
 const roadKindOfMask = (m) => {
@@ -378,6 +394,7 @@ async function runDesktop() {
     objCount: document.getElementById('objectives-count').textContent,
     goalItems: document.querySelectorAll('#objectives-list .obj-item').length,
     ledgerChips: document.querySelectorAll('#ledger .res-chip').length,
+    ledgerOverflow: (() => { const el = document.getElementById('ledger'); return el.scrollWidth - el.clientWidth; })(),
     cards: Array.from(document.querySelectorAll('#dock-cards .build-card')).map((c) => c.dataset.type),
     tabs: Array.from(document.querySelectorAll('#dock-tabs .dock-tab')).map((c) => c.dataset.cat),
     inspectorHidden: document.getElementById('inspector').hidden,
@@ -385,10 +402,10 @@ async function runDesktop() {
     overflowX: document.documentElement.scrollWidth - window.innerWidth,
   }));
   check('HUD initial values match snapshot', hud0.coins === '600' && hud0.pop === '4 / 8' && hud0.jobs === '4 / 1' && hud0.water === '2 / 2' && hud0.objCount === '0 / 7' && hud0.goalItems === 7, JSON.stringify(hud0));
-  check('dock has 6 category tabs in order', hud0.tabs.join(',') === 'farming,production,livestock,markets,town,roads', hud0.tabs.join(','));
+  check('dock has 9 category tabs in order', hud0.tabs.join(',') === 'farming,extraction,production,livestock,markets,town,roads,zones,land', hud0.tabs.join(','));
   check('farming tab shows Wheat Field, Barley Field, Water Well + Demolish', hud0.cards.join(',') === 'wheat_field,barley_field,well,demolish', hud0.cards.join(','));
-  check('ledger lists all 12 resources', hud0.ledgerChips === 12, String(hud0.ledgerChips));
-  check('no horizontal overflow on desktop', hud0.overflowX <= 0, 'overflowX=' + hud0.overflowX);
+  check('ledger lists all 16 resources', hud0.ledgerChips === 16, String(hud0.ledgerChips));
+  check('no horizontal overflow on desktop and all 16 ledger chips fit one row', hud0.overflowX <= 0 && hud0.ledgerOverflow <= 1, 'overflowX=' + hud0.overflowX + ' ledgerOverflow=' + hud0.ledgerOverflow);
   await shot('desktop-01-initial.png', 400);
 
   // ============================================================ 1b. in-game options (gear button, FPS badge, G hotkey)
@@ -973,7 +990,7 @@ async function runDesktop() {
     await sleep(200);
   }
   s = await snap();
-  check('showcase has all 21 building types', ALL_TYPES.length === 21 && ALL_TYPES.every((t) => s.buildings.some((b) => b.type === t)), 'missing=' + ALL_TYPES.filter((t) => !s.buildings.some((b) => b.type === t)).join(','));
+  check('showcase has all 21 building types', SHOWCASE_TYPES.length === 21 && SHOWCASE_TYPES.every((t) => s.buildings.some((b) => b.type === t)), 'missing=' + SHOWCASE_TYPES.filter((t) => !s.buildings.some((b) => b.type === t)).join(','));
   const conn = [sheep, cattle, pig, slaughter, meatMkt, comm, vendor, storage, house3, house4, barley, gate2, well2, well3, schoolBld, parkBld].map((b) => { const live = s.buildings.find((x) => x.id === b.id); return { type: b.type, id: b.id, roadOk: live ? live.roadOk : null, waterOk: live ? live.waterOk : null, status: live ? live.status : 'missing' }; });
   check('showcase additions are road/water connected', conn.every((c) => c.roadOk === true && c.waterOk === true), JSON.stringify(conn.filter((c) => !(c.roadOk && c.waterOk))));
   const countsByType = {};
@@ -1215,6 +1232,401 @@ async function runDesktop() {
     check('community market selectable for inspector screenshot', false, 'click did not select community market');
   }
 
+  // ============================================================ 13. Phase 1: zones, resource nodes, camps, manor, paved roads and land parcels
+  {
+    await earned(480, 'Phase 1 surveys and camps');
+    // pause so every paint and advance below is deterministic
+    await page.locator('.speed-btn[data-speed="0"]').click();
+    await sleep(260);
+    await page.keyboard.press('Escape');
+    await sleep(200);
+
+    const panToCell = async (gx, gz, view = { dist: 19, pitch: 0.84, yaw: 0.68 }) => {
+      await ev(([x, z, v]) => {
+        const c = window.__ember.cam;
+        c.tx = x + 0.5 - 14; c.tz = z + 0.5 - 14;
+        if (v) { c.dist = v.dist; c.pitch = v.pitch; c.yaw = v.yaw; }
+        // snap the eased camera to its target so slow SwiftShader frames cannot leave it drifting while we click
+        if (typeof c.settle === 'function') c.settle();
+      }, [gx, gz, view]);
+      await sleep(520);
+      return ev(([x, z]) => {
+        const pt = window.__ember.screenOfCell(x, z, 0.08);
+        const el = document.elementFromPoint(pt.x, pt.y);
+        return { x: Math.round(pt.x), y: Math.round(pt.y), cover: el ? (el.id || el.className || el.tagName) : 'none' };
+      }, [gx, gz]);
+    };
+    const clickCell = async (gx, gz, wait = 240) => {
+      const pt = await ev(([x, z]) => window.__ember.screenOfCell(x, z, 0.08), [gx, gz]);
+      await page.mouse.move(pt.x, pt.y);
+      await sleep(240);
+      await page.mouse.click(pt.x, pt.y, { button: 'left' });
+      await sleep(wait);
+      return pt;
+    };
+
+    // --- 13a. resource nodes and unsurveyed parcels exist from the start and are rendered by the world
+    const p1Start = await probes();
+    const s1Start = await snap();
+    const nodeSim = {};
+    for (const n of s1Start.nodes) nodeSim[n.type] = (nodeSim[n.type] || 0) + 1;
+    check('resource node models match the simulation nodes (forest, stone, berries and fish)', s1Start.nodes.length >= 15 && p1Start.nodes.count === s1Start.nodes.length && p1Start.nodes.visuals === s1Start.nodes.length && Object.keys(nodeSim).every((t) => p1Start.nodes.types[t] === nodeSim[t]), JSON.stringify({ nodes: s1Start.nodes.length, sim: nodeSim, probe: p1Start.nodes.types }));
+    check('map starts with four unsurveyed parcels and four locked rim bands', ['north', 'east', 'south', 'west'].every((k) => s1Start.parcels[k] === false) && p1Start.territory.lockedBands === 4 && ['north', 'east', 'south', 'west'].every((k) => p1Start.territory.parcels[k] === false), JSON.stringify({ parcels: s1Start.parcels, territory: p1Start.territory }));
+
+    // --- 13b. Zones tab, Residential brush ghost, painting with real clicks and the automatic house
+    await page.locator("#dock-tabs [data-cat='zones']").click();
+    await sleep(240);
+    const zoneDock = await ev(() => ({
+      active: document.querySelector('#dock-tabs .dock-tab.is-active')?.dataset.cat,
+      cards: Array.from(document.querySelectorAll('#dock-cards .build-card')).map((c) => c.dataset.type),
+      zoneCards: document.querySelectorAll('#dock-cards .card-zone:not(.card-zone-clear)').length,
+      colored: Array.from(document.querySelectorAll('#dock-cards .card-zone:not(.card-zone-clear)')).every((c) => (c.style.getPropertyValue('--zone-color') || '').trim().length > 0),
+    }));
+    check('Zones tab lists 6 coloured zone brushes, Clear Zone and Demolish', zoneDock.active === 'zones' && zoneDock.zoneCards === 6 && zoneDock.colored && zoneDock.cards.join(',') === 'zone_residential,zone_woodcutting,zone_reforestation,zone_foraging,zone_fishing,zone_patrol,zone_none,demolish', JSON.stringify(zoneDock));
+
+    await page.locator("#dock-cards [data-type='zone_residential']").click();
+    await sleep(240);
+    const brush = await ev(() => ({ tool: window.__ember.tool(), hintHidden: document.getElementById('tool-hint').hidden, hint: document.getElementById('tool-hint').textContent }));
+    check('picking the Residential brush arms the zone tool and explains it in the hint bar', brush.tool === 'zone_residential' && brush.hintHidden === false && /Residential zone/i.test(brush.hint) && /rise automatically/i.test(brush.hint), JSON.stringify(brush));
+
+    const resSpot = await ev(() => {
+      const em = window.__ember.engine;
+      const s = window.__ember.snapshot();
+      const occ = new Set();
+      for (const b of s.buildings) for (let x = b.gx; x < b.gx + b.w; x++) for (let z = b.gz; z < b.gz + b.d; z++) occ.add(x + ',' + z);
+      const roads = new Set(s.buildings.filter((b) => b.type === 'road' || b.type === 'paved_road').map((b) => b.gx + ',' + b.gz));
+      const nodes = new Set(s.nodes.map((n) => n.gx + ',' + n.gz));
+      const wells = s.buildings.filter((b) => b.type === 'well').map((w) => ({ x: w.gx + w.w / 2 - 14, z: w.gz + w.d / 2 - 14 }));
+      for (let gz = 1; gz < 26; gz++) for (let gx = 1; gx < 26; gx++) {
+        let ok = true;
+        for (let x = gx; x <= gx + 1 && ok; x++) for (let z = gz; z <= gz + 1 && ok; z++) {
+          if (occ.has(x + ',' + z) || nodes.has(x + ',' + z) || !em.inTerritory(x, z)) ok = false;
+        }
+        if (!ok) continue;
+        const adj = [[gx - 1, gz], [gx - 1, gz + 1], [gx + 2, gz], [gx + 2, gz + 1], [gx, gz - 1], [gx + 1, gz - 1], [gx, gz + 2], [gx + 1, gz + 2]].some(([x, z]) => roads.has(x + ',' + z));
+        if (!adj) continue;
+        const cx = gx + 1 - 14, cz = gz + 1 - 14;
+        if (!wells.some((w) => Math.hypot(cx - w.x, cz - w.z) <= 6 - 1e-6)) continue;
+        return { gx, gz };
+      }
+      return null;
+    });
+    let autoHouse = null;
+    if (!resSpot) {
+      check('free residential site found beside a road within a well reach', false, 'no free 2x2 block next to a road and within 6 tiles of a well');
+    } else {
+      const resCells = [[resSpot.gx, resSpot.gz], [resSpot.gx + 1, resSpot.gz], [resSpot.gx, resSpot.gz + 1], [resSpot.gx + 1, resSpot.gz + 1]];
+      const panRes = await panToCell(resSpot.gx, resSpot.gz);
+      for (const [x, z] of resCells) await clickCell(x, z, 190);
+      const sZone = await snap();
+      const pZone = await probes();
+      const painted = resCells.every(([x, z]) => sZone.zones.some((c) => c.x === x && c.z === z && c.zone === 'residential'));
+      check('clicking four cells with the Residential brush paints a 2x2 residential zone', painted && sZone.zoneCounts.residential === 4 && pZone.zones.cells === 4 && pZone.zones.rendered === 4, JSON.stringify({ counts: sZone.zoneCounts, probe: pZone.zones, pan: panRes }));
+
+      const hoverCell = await ev(([gx, gz]) => {
+        const e = window.__ember;
+        for (const [x, z] of [[gx - 1, gz], [gx, gz - 1], [gx + 2, gz + 1], [gx + 1, gz - 1], [gx - 1, gz + 1], [gx + 2, gz]]) {
+          if (e.engine.inTerritory(x, z) && !e.engine.getBuildingAt(x, z) && !e.engine.zoneAt(x, z)) return { gx: x, gz: z };
+        }
+        return { gx: gx - 1, gz };
+      }, [resSpot.gx, resSpot.gz]);
+      const hoverPt = await ev(([x, z]) => window.__ember.screenOfCell(x, z, 0.08), [hoverCell.gx, hoverCell.gz]);
+      await page.mouse.move(hoverPt.x, hoverPt.y);
+      await sleep(380);
+      const zGhost = await ev(() => ({ ghost: window.__ember.ghost(), probe: window.__ember.probes().ghost }));
+      check('the zone brush shows a valid ghost quad on a free cell while hovering the map', zGhost.ghost?.tool === 'zone_residential' && zGhost.ghost?.shown === true && zGhost.ghost?.valid === true && zGhost.ghost?.gx === hoverCell.gx && zGhost.ghost?.gz === hoverCell.gz && zGhost.probe.tool === 'zone_residential' && zGhost.probe.visible === true, JSON.stringify({ hoverCell, ...zGhost }));
+      await shot('desktop-16-zone-brush.png', 250);
+
+      autoHouse = await ev(([gx, gz]) => {
+        const e = window.__ember;
+        const em = e.engine;
+        const before = em.getSnapshot();
+        let prev = before.coins;
+        let raisedAt = -1;
+        let drop = 0;
+        let houseId = null;
+        for (let i = 0; i < 80; i++) {
+          e.advance(0.05);
+          const sn = em.getSnapshot();
+          const h = sn.buildings.find((b) => b.type === 'house' && b.gx === gx && b.gz === gz && b.zoned);
+          if (h) { raisedAt = Math.round((i + 1) * 0.05 * 100) / 100; drop = prev - sn.coins; houseId = h.id; break; }
+          prev = sn.coins;
+        }
+        e.advance(12);
+        const after = em.getSnapshot();
+        const h = houseId ? after.buildings.find((b) => b.id === houseId) : null;
+        e.refresh();
+        return { before: before.coins, raisedAt, drop, houseId, residents: h ? h.residents : -1, zoned: h ? h.zoned : false, roadOk: h ? h.roadOk : false, waterOk: h ? h.waterOk : false, status: h ? h.status : '' };
+      }, [resSpot.gx, resSpot.gz]);
+      check('a residential zone raises a house automatically on the next 2.5s tick and charges 80 coins', !!autoHouse.houseId && autoHouse.zoned === true && autoHouse.raisedAt >= 2.45 && autoHouse.raisedAt <= 2.8 && autoHouse.drop === 80 && autoHouse.roadOk === true && autoHouse.waterOk === true && autoHouse.residents >= 1, JSON.stringify(autoHouse));
+      await shot('desktop-17-auto-house.png', 350);
+
+      // Clear Zone: allowed even under the auto-raised house, and the house itself stays
+      await page.locator("#dock-cards [data-type='zone_none']").click();
+      await sleep(240);
+      const clearBrush = await ev(() => ({ tool: window.__ember.tool(), hint: document.getElementById('tool-hint').textContent }));
+      for (const [x, z] of resCells) await clickCell(x, z, 200);
+      const sClear = await snap();
+      const pClear = await probes();
+      check('Clear Zone removes the painted zone even under the auto-raised house, which stays standing', clearBrush.tool === 'zone_none' && /Clear/i.test(clearBrush.hint) && (sClear.zoneCounts.residential || 0) === 0 && pClear.zones.cells === 0 && pClear.zones.rendered === 0 && sClear.buildings.some((b) => b.id === autoHouse.houseId), JSON.stringify({ counts: sClear.zoneCounts, probe: pClear.zones, tool: clearBrush.tool }));
+      await page.keyboard.press('Escape');
+      await sleep(180);
+    }
+
+    // --- 13c. Paved Road: shares the junction auto-shape network with dirt roads
+    await page.locator("#dock-tabs [data-cat='roads']").click();
+    await sleep(220);
+    const roadDock = await ev(() => Array.from(document.querySelectorAll('#dock-cards .build-card')).map((c) => c.dataset.type));
+    check('Roads and Walls tab offers Paved Road alongside the dirt Road', roadDock.includes('paved_road') && roadDock.includes('road') && roadDock.includes('demolish'), roadDock.join(','));
+
+    const roadSpot = await ev(() => {
+      const s = window.__ember.snapshot();
+      const occ = new Set();
+      for (const b of s.buildings) for (let x = b.gx; x < b.gx + b.w; x++) for (let z = b.gz; z < b.gz + b.d; z++) occ.add(x + ',' + z);
+      const nodeSet = new Set(s.nodes.map((n) => n.gx + ',' + n.gz));
+      const dirt = s.buildings.filter((b) => b.type === 'road');
+      const dirs = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+      for (const pass of [0, 1]) {
+        for (const r of dirt) {
+          const arms = dirs.map(([dx, dz]) => [r.gx + dx, r.gz + dz]);
+          const armCount = arms.filter(([x, z]) => occ.has(x + ',' + z)).length;
+          if (pass === 0 && armCount !== 1) continue;
+          for (const [x, z] of arms) {
+            if (x < 1 || z < 1 || x > 26 || z > 26) continue;
+            if (occ.has(x + ',' + z) || nodeSet.has(x + ',' + z)) continue;
+            return { dirt: { gx: r.gx, gz: r.gz, id: r.id }, at: { gx: x, gz: z } };
+          }
+        }
+      }
+      return null;
+    });
+    if (!roadSpot) {
+      check('free cell beside a dirt road found for the Paved Road test', false, 'no dirt road has a free neighbour');
+    } else {
+      const pavedTool = await pickTool('paved_road');
+      const panPaved = await panToCell(roadSpot.at.gx, roadSpot.at.gz, { dist: 14, pitch: 0.82, yaw: 0.68 });
+      await page.mouse.move(panPaved.x, panPaved.y);
+      await sleep(420);
+      const beforePaved = await snap();
+      const prBeforePaved = await probes();
+      const oldDirtProbe = roadProbeAnyOf(prBeforePaved, beforePaved, roadSpot.dirt.gx, roadSpot.dirt.gz);
+      const wantPavedMask = roadMaskAnyFromSnap(beforePaved, roadSpot.at.gx, roadSpot.at.gz);
+      const wantPavedKind = roadKindOfMask(wantPavedMask);
+      const pavedGhost = await ev(() => ({ ghost: window.__ember.ghost(), shape: window.__ember.probes().ghost }));
+      check('Paved Road ghost previews the junction it will form against the touching dirt roads', pavedTool === 'paved_road' && pavedGhost.ghost?.tool === 'paved_road' && pavedGhost.ghost?.gx === roadSpot.at.gx && pavedGhost.ghost?.gz === roadSpot.at.gz && pavedGhost.ghost?.valid === true && pavedGhost.shape.visible === true && pavedGhost.shape.roadMask === wantPavedMask && pavedGhost.shape.roadKind === wantPavedKind, JSON.stringify({ want: wantPavedKind + ':' + wantPavedMask, at: roadSpot.at, ghost: pavedGhost.ghost, shape: pavedGhost.shape, pan: panPaved }));
+      await page.mouse.click(panPaved.x, panPaved.y, { button: 'left' });
+      await sleep(360);
+      const sPaved = await snap();
+      const prPaved = await probes();
+      const pavedB = sPaved.buildings.find((b) => b.type === 'paved_road' && b.gx === roadSpot.at.gx && b.gz === roadSpot.at.gz);
+      const pavedProbe = pavedB ? roadProbeAnyOf(prPaved, sPaved, roadSpot.at.gx, roadSpot.at.gz) : null;
+      const dirtProbe = roadProbeAnyOf(prPaved, sPaved, roadSpot.dirt.gx, roadSpot.dirt.gz);
+      const dirtWantMask = roadMaskAnyFromSnap(sPaved, roadSpot.dirt.gx, roadSpot.dirt.gz);
+      const dirtStill = sPaved.buildings.find((b) => b.id === roadSpot.dirt.id);
+      check('clicking with Paved Road builds it for 9 coins and reshapes the touching dirt road into a shared junction', !!pavedB && sPaved.coins === beforePaved.coins - 9 && !!pavedProbe && pavedProbe.type === 'paved_road' && pavedProbe.mask === wantPavedMask && pavedProbe.kind === wantPavedKind && !!dirtProbe && !!oldDirtProbe && !!dirtStill && dirtProbe.mask === dirtWantMask && dirtProbe.kind === roadKindOfMask(dirtWantMask) && dirtProbe.mask !== oldDirtProbe.mask, JSON.stringify({ paved: pavedProbe, dirt: { old: oldDirtProbe, now: dirtProbe, want: roadKindOfMask(dirtWantMask) + ':' + dirtWantMask }, coins: [beforePaved.coins, sPaved.coins] }));
+      await page.mouse.move(720, 20);
+      await sleep(380);
+      await shot('desktop-18-paved-road.png', 250);
+      await page.keyboard.press('Escape');
+      await sleep(180);
+    }
+
+    // --- 13d. Extraction tab + Lumber Camp harvesting a forest node
+    await page.locator("#dock-tabs [data-cat='extraction']").click();
+    await sleep(220);
+    const extDock = await ev(() => Array.from(document.querySelectorAll('#dock-cards .build-card')).map((c) => ({ type: c.dataset.type, name: c.querySelector('.card-name')?.textContent ?? '' })));
+    check('Extraction tab lists Lumber Camp, Stonecutter Camp, Forester Camp, Gathering Hut, Fishing Hut + Demolish', extDock.map((c) => c.type).join(',') === 'lumber_camp,stonecutter_camp,forester_camp,gathering_hut,fishing_hut,demolish', JSON.stringify(extDock));
+
+    const campPlan = await ev(() => {
+      const s = window.__ember.snapshot();
+      const occ = new Set();
+      for (const b of s.buildings) for (let x = b.gx; x < b.gx + b.w; x++) for (let z = b.gz; z < b.gz + b.d; z++) occ.add(x + ',' + z);
+      const nodeSet = new Set(s.nodes.map((n) => n.gx + ',' + n.gz));
+      const wells = s.buildings.filter((b) => b.type === 'well').map((w) => ({ x: w.gx + w.w / 2 - 14, z: w.gz + w.d / 2 - 14 }));
+      const free = (x, z) => x >= 1 && z >= 1 && x < 27 && z < 27 && !occ.has(x + ',' + z) && !nodeSet.has(x + ',' + z);
+      const inWell = (cx, cz) => wells.some((w) => Math.hypot(cx - w.x, cz - w.z) <= 6 - 1e-6);
+      const forests = s.nodes.filter((n) => n.type === 'forest' && n.amount > 0).sort((a, b) => b.amount - a.amount);
+      let fallback = null;
+      for (const n of forests) {
+        const nx = n.gx + 0.5 - 14, nz = n.gz + 0.5 - 14;
+        for (let gz = Math.max(1, n.gz - 5); gz <= Math.min(25, n.gz + 5); gz++) {
+          for (let gx = Math.max(1, n.gx - 5); gx <= Math.min(25, n.gx + 5); gx++) {
+            const cx = gx + 1 - 14, cz = gz + 1 - 14;
+            const d = Math.hypot(cx - nx, cz - nz);
+            if (d > 5.2) continue;
+            if (!free(gx, gz) || !free(gx + 1, gz) || !free(gx, gz + 1) || !free(gx + 1, gz + 1)) continue;
+            const roadCands = [[gx - 1, gz], [gx - 1, gz + 1], [gx + 2, gz], [gx + 2, gz + 1], [gx, gz - 1], [gx + 1, gz - 1], [gx, gz + 2], [gx + 1, gz + 2]].filter(([x, z]) => free(x, z));
+            if (!roadCands.length) continue;
+            const plan = { node: { id: n.id, gx: n.gx, gz: n.gz, amount: n.amount }, block: { gx, gz }, road: { gx: roadCands[0][0], gz: roadCands[0][1] }, wellOk: inWell(cx, cz), dist: Math.round(d * 100) / 100 };
+            if (plan.wellOk) return plan;
+            if (!fallback) fallback = plan;
+          }
+        }
+      }
+      return fallback;
+    });
+    if (!campPlan) {
+      check('free camp site beside a forest node found', false, 'no forest node has a free 2x2 block and road cell within reach');
+    } else {
+      await panToCell(campPlan.road.gx, campPlan.road.gz, { dist: 16, pitch: 0.84, yaw: 0.68 });
+      const rTool = await pickTool('road');
+      await clickCell(campPlan.road.gx, campPlan.road.gz, 300);
+      const sCampRoad = await snap();
+      const roadOkBuilt = rTool === 'road' && sCampRoad.buildings.some((b) => b.type === 'road' && b.gx === campPlan.road.gx && b.gz === campPlan.road.gz);
+      const campB = roadOkBuilt ? await place('lumber_camp', campPlan.block.gx, campPlan.block.gz) : null;
+      let wellFallback = null;
+      if (campB && !campPlan.wellOk) {
+        // the chosen site lies outside every well: drop a well within reach so the camp is watered
+        const wcell = await ev(([gx, gz]) => {
+          const s = window.__ember.snapshot();
+          const occ = new Set();
+          for (const b of s.buildings) for (let x = b.gx; x < b.gx + b.w; x++) for (let z = b.gz; z < b.gz + b.d; z++) occ.add(x + ',' + z);
+          const nodeSet = new Set(s.nodes.map((n) => n.gx + ',' + n.gz));
+          const cx = gx + 1 - 14, cz = gz + 1 - 14;
+          for (let z = gz - 5; z <= gz + 6; z++) for (let x = gx - 5; x <= gx + 6; x++) {
+            if (x < 0 || z < 0 || x > 27 || z > 27) continue;
+            if (occ.has(x + ',' + z) || nodeSet.has(x + ',' + z)) continue;
+            if (Math.hypot(x + 0.5 - 14 - cx, z + 0.5 - 14 - cz) > 4.5) continue;
+            return { gx: x, gz: z };
+          }
+          return null;
+        }, [campPlan.block.gx, campPlan.block.gz]);
+        if (wcell) {
+          await pickTool('well');
+          await panToCell(wcell.gx, wcell.gz, { dist: 16, pitch: 0.84, yaw: 0.68 });
+          await clickCell(wcell.gx, wcell.gz, 320);
+          const sWell = await snap();
+          wellFallback = sWell.buildings.some((b) => b.type === 'well' && b.gx === wcell.gx && b.gz === wcell.gz) ? wcell : null;
+        }
+      }
+      const campRun = await ev(([blockGx, blockGz]) => {
+        const e = window.__ember;
+        const em = e.engine;
+        const listCamp = (sn) => sn.buildings.find((b) => b.type === 'lumber_camp' && b.gx === blockGx && b.gz === blockGz);
+        const before = em.getSnapshot();
+        const woodBefore = before.resources.wood || 0;
+        const forestBefore = before.nodes.filter((n) => n.type === 'forest').reduce((n, r) => n + r.amount, 0);
+        for (let guard = 0; guard < 16; guard++) {
+          e.advance(2.5);
+          const c = listCamp(em.getSnapshot());
+          if (c && c.cycles >= 2) break;
+        }
+        const after = em.getSnapshot();
+        const camp = listCamp(after);
+        const forestAfter = after.nodes.filter((n) => n.type === 'forest').reduce((n, r) => n + r.amount, 0);
+        e.refresh();
+        return {
+          seconds: Math.round((after.time - before.time) * 100) / 100,
+          camp: camp ? { status: camp.status, cycles: camp.cycles, staff: camp.staff, roadOk: camp.roadOk, waterOk: camp.waterOk, totalProduced: camp.totalProduced, active: camp.active } : null,
+          woodBefore, woodAfter: after.resources.wood || 0, forestBefore, forestAfter,
+        };
+      }, [campPlan.block.gx, campPlan.block.gz]);
+      check('Lumber Camp is placed from the Extraction tab, gets road + water, fells a forest node and adds wood', roadOkBuilt && !!campB && !!campRun.camp && campRun.camp.roadOk === true && campRun.camp.waterOk === true && campRun.camp.active === true && campRun.camp.cycles >= 2 && /Felling forest at \(\d+, \d+\)/.test(campRun.camp.status) && campRun.woodAfter - campRun.woodBefore === campRun.camp.totalProduced && campRun.woodAfter - campRun.woodBefore >= 4 && campRun.forestAfter === campRun.forestBefore - campRun.camp.totalProduced, JSON.stringify({ plan: campPlan, roadOkBuilt, campBuilt: !!campB, wellFallback, run: campRun }));
+      await shot('desktop-19-lumber-camp.png', 350);
+      await page.keyboard.press('Escape');
+      await sleep(180);
+    }
+
+    // --- 13e. Manor House monument: influence radius, inspector and growth ring
+    const manorPlan = await ev(() => {
+      const s = window.__ember.snapshot();
+      const occ = new Set();
+      for (const b of s.buildings) for (let x = b.gx; x < b.gx + b.w; x++) for (let z = b.gz; z < b.gz + b.d; z++) occ.add(x + ',' + z);
+      const nodeSet = new Set(s.nodes.map((n) => n.gx + ',' + n.gz));
+      const houses = s.buildings.filter((b) => b.type === 'house').map((h) => ({ id: h.id, x: h.gx + h.w / 2 - 14, z: h.gz + h.d / 2 - 14 }));
+      const free = (x, z) => x >= 0 && z >= 0 && x < 28 && z < 28 && !occ.has(x + ',' + z) && !nodeSet.has(x + ',' + z);
+      for (let gz = 0; gz < 26; gz++) for (let gx = 0; gx < 26; gx++) {
+        let ok = true;
+        for (let x = gx; x < gx + 3 && ok; x++) for (let z = gz; z < gz + 3 && ok; z++) if (!free(x, z)) ok = false;
+        if (!ok) continue;
+        const cx = gx + 1.5 - 14, cz = gz + 1.5 - 14;
+        const near = houses.filter((h) => Math.hypot(h.x - cx, h.z - cz) <= 7 - 1e-6).map((h) => h.id);
+        if (near.length < 2) continue;
+        const roadCands = [];
+        for (let z = gz; z < gz + 3; z++) { roadCands.push([gx - 1, z], [gx + 3, z]); }
+        for (let x = gx; x < gx + 3; x++) { roadCands.push([x, gz - 1], [x, gz + 3]); }
+        const road = roadCands.find(([x, z]) => free(x, z));
+        if (!road) continue;
+        return { block: { gx, gz }, road: { gx: road[0], gz: road[1] }, near };
+      }
+      return null;
+    });
+    if (!manorPlan) {
+      check('free 3x3 manor site beside houses found', false, 'no free 3x3 block with a free road cell within 7 tiles of two houses');
+    } else {
+      await panToCell(manorPlan.road.gx, manorPlan.road.gz, { dist: 21, pitch: 0.86, yaw: 0.68 });
+      const mRoadTool = await pickTool('road');
+      await clickCell(manorPlan.road.gx, manorPlan.road.gz, 320);
+      const sMRoad = await snap();
+      const manorBuilt = sMRoad.buildings.some((b) => b.type === 'road' && b.gx === manorPlan.road.gx && b.gz === manorPlan.road.gz) ? await place('manor', manorPlan.block.gx, manorPlan.block.gz) : null;
+      await page.keyboard.press('Escape');
+      await sleep(220);
+      await adv(0.2);
+      const sManor = await snap();
+      const mB = sManor.buildings.find((b) => b.type === 'manor');
+      const mcx = manorPlan.block.gx + 1.5 - 14;
+      const mcz = manorPlan.block.gz + 1.5 - 14;
+      const nearIds = sManor.buildings.filter((b) => b.type === 'house').filter((h) => Math.hypot(h.gx + h.w / 2 - 14 - mcx, h.gz + h.d / 2 - 14 - mcz) <= 7 + 1e-6).map((h) => h.id).sort();
+      check('Manor House is placed from the Town tab, connects to its road and counts the houses inside 7 tiles', mRoadTool === 'road' && !!manorBuilt && !!mB && mB.roadOk === true && sManor.manor.radius === 7 && sManor.manor.houses >= 2 && sManor.manor.houses === nearIds.length && [...sManor.manor.houseIds].sort().join(',') === nearIds.join(',') && /Estate seat — \d+ houses? in influence \(\+25% growth, \+\d+ coins per tax\)/.test(mB.status), JSON.stringify({ plan: manorPlan, status: mB ? mB.status : null, manor: sManor.manor, nearIds }));
+      const selManor = await selectByClick(mB ? mB.id : '', [1.4, 2.0, 0.8, 2.6]);
+      await sleep(280);
+      const inspM = await readInspector();
+      const pManor = await probes();
+      check('selecting the Manor shows its estate inspector and a 7-tile influence ring', !!selManor && inspM.title === 'Manor House' && inspM.text.includes('Estate seat') && inspM.text.includes('Radius 7 tiles') && pManor.coverageVisible === true && pManor.coverageRadius === 7, JSON.stringify({ selected: !!selManor, title: inspM.title, coverageVisible: pManor.coverageVisible, coverageRadius: pManor.coverageRadius, text: inspM.text.slice(0, 220) }));
+      await shot('desktop-20-manor-influence.png', 320);
+      await page.keyboard.press('Escape');
+      await sleep(200);
+    }
+
+    // --- 13f. Land tab: survey North Ridge, then build on the unlocked rim while the locked east rim refuses
+    await page.locator('#camera-controls [data-cam="home"]').click();
+    await sleep(1400);
+    await page.locator("#dock-tabs [data-cat='land']").click();
+    await sleep(240);
+    const landDock = await ev(() => ({
+      active: document.querySelector('#dock-tabs .dock-tab.is-active')?.dataset.cat,
+      parcels: Array.from(document.querySelectorAll('#dock-cards .card-parcel')).map((c) => ({ id: c.dataset.parcel, name: c.querySelector('.card-name')?.textContent ?? '', cost: (c.querySelector('.card-cost')?.textContent ?? '').replace(/\s+/g, ' ').trim(), built: c.classList.contains('is-built') })),
+    }));
+    check('Land tab lists the four surveyable parcels with their prices', landDock.active === 'land' && landDock.parcels.map((p) => p.id).join(',') === 'north,east,south,west' && landDock.parcels.every((p) => /🪙\s*\d+/.test(p.cost) && p.built === false), JSON.stringify(landDock));
+    const beforeParcel = await snap();
+    const prBeforeParcel = await probes();
+    await page.locator("#dock-cards [data-parcel='north']").click();
+    await sleep(420);
+    const sParcel = await snap();
+    const prParcel = await probes();
+    const tParcel = await toasts();
+    const northCard = await ev(() => { const c = document.querySelector("#dock-cards [data-parcel='north']"); return { built: c.classList.contains('is-built'), cost: (c.querySelector('.card-cost')?.textContent ?? '').replace(/\s+/g, ' ').trim(), disabled: !!c.disabled }; });
+    await shot('desktop-21-land-parcels.png', 0);
+    check('clicking North Ridge charges 110 coins, unlocks 4 nodes, lifts a locked rim band and marks the card surveyed', sParcel.coins === beforeParcel.coins - 110 && sParcel.parcels.north === true && sParcel.parcels.east === false && sParcel.nodes.length === beforeParcel.nodes.length + 4 && prParcel.nodes.count === sParcel.nodes.length && prParcel.nodes.visuals === sParcel.nodes.length && prParcel.territory.parcels.north === true && prParcel.territory.lockedBands === prBeforeParcel.territory.lockedBands - 1 && northCard.built === true && /Surveyed/.test(northCard.cost) && tParcel.some((t) => /North Ridge surveyed/.test(t.text)), JSON.stringify({ coins: [beforeParcel.coins, sParcel.coins], nodes: [beforeParcel.nodes.length, sParcel.nodes.length], locked: [prBeforeParcel.territory.lockedBands, prParcel.territory.lockedBands], card: northCard, toasts: tParcel.map((t) => t.text) }));
+    // a road on the surveyed north rim is allowed; the still-locked east rim refuses with a survey prompt
+    const rimRoadTool = await pickTool('road');
+    const panLocked = await panToCell(28, 10, { dist: 20, pitch: 0.84, yaw: 0.68 });
+    await page.mouse.move(panLocked.x, panLocked.y);
+    await sleep(420);
+    const lockedGhost = await ev(() => window.__ember.ghost());
+    await page.mouse.click(panLocked.x, panLocked.y, { button: 'left' });
+    await sleep(300);
+    const sLockedClick = await snap();
+    const panNorth = await panToCell(12, -1, { dist: 20, pitch: 0.84, yaw: 0.68 });
+    await page.mouse.move(panNorth.x, panNorth.y);
+    await sleep(420);
+    const northGhost = await ev(() => window.__ember.ghost());
+    const beforeRim = await snap();
+    await page.mouse.click(panNorth.x, panNorth.y, { button: 'left' });
+    await sleep(340);
+    const sRim = await snap();
+    const rimRoad = sRim.buildings.find((b) => b.type === 'road' && b.gx === 12 && b.gz === -1);
+    check('the locked east rim refuses with a survey prompt, then the surveyed north rim accepts a road', rimRoadTool === 'road' && !!lockedGhost && lockedGhost.valid === false && /survey that parcel/i.test(lockedGhost.reason || '') && !!northGhost && northGhost.valid === true && !!rimRoad && sRim.coins === beforeRim.coins - 4 && sLockedClick.coins === beforeParcel.coins - 110 && !sLockedClick.buildings.some((b) => b.type === 'road' && b.gx === 28 && b.gz === 10), JSON.stringify({ lockedGhost, northGhost, rimRoad: rimRoad ? { gx: rimRoad.gx, gz: rimRoad.gz } : null, coins: [beforeRim.coins, sRim.coins], lockedCoins: sLockedClick.coins, pans: [panLocked.cover, panNorth.cover] }));
+    await page.mouse.move(720, 20);
+    await page.waitForFunction(() => document.querySelectorAll('#toasts .toast').length === 0, null, { timeout: 6000 }).catch(() => {});
+    await sleep(250);
+    await shot('desktop-22-new-land-road.png', 250);
+    await page.keyboard.press('Escape');
+    await sleep(200);
+    await page.locator('#camera-controls [data-cam="home"]').click();
+    await sleep(1400);
+  }
+
   check('no browser console errors during desktop playtest', report.consoleErrors.length === 0, report.consoleErrors.slice(0, 3).join(' | '));
   check('no uncaught page errors during desktop playtest', report.pageErrors.length === 0, report.pageErrors.slice(0, 2).join(' | '));
   await ctx.close();
@@ -1369,6 +1781,20 @@ async function runMobile() {
   check('mobile: tapping the map with Water Well tool places it and charges 40 coins', !!placedM && placedM.coinsBefore - placedM.coinsAfter === 40, placedM ? JSON.stringify(placedM) : `tool=${toolM}, no visible free cell worked`);
   await ev(() => { window.__ember.advance(0.25); });
   await mShot('mobile-03-placed.png', 500);
+  // Zones tab and a residential brush on a phone-sized screen
+  await page.locator("#dock-tabs [data-cat='zones']").tap();
+  await sleep(280);
+  const mZones = await ev(() => ({
+    active: document.querySelector('#dock-tabs .dock-tab.is-active')?.dataset.cat,
+    cards: Array.from(document.querySelectorAll('#dock-cards .build-card')).map((c) => c.dataset.type),
+    scrollW: document.documentElement.scrollWidth,
+    innerW: window.innerWidth,
+  }));
+  await page.locator("#dock-cards [data-type='zone_residential']").tap();
+  await sleep(260);
+  const mZoneTool = await ev(() => ({ tool: window.__ember.tool(), hint: !document.getElementById('tool-hint').hidden }));
+  check('mobile: Zones tab offers the six brushes and tapping Residential arms the zone tool', mZones.active === 'zones' && mZones.cards.join(',') === 'zone_residential,zone_woodcutting,zone_reforestation,zone_foraging,zone_fishing,zone_patrol,zone_none,demolish' && mZoneTool.tool === 'zone_residential' && mZoneTool.hint === true && mZones.scrollW <= mZones.innerW + 1, JSON.stringify({ ...mZones, tool: mZoneTool }));
+  await mShot('mobile-04-zones.png', 400);
   check('mobile: no console or page errors', mErrors.length === 0, mErrors.slice(0, 3).join(' | '));
   await ctx.close();
 }

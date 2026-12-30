@@ -140,7 +140,7 @@ export class VillagerSystem {
       const link = b.roadLink ? { x: b.roadLink.x, z: b.roadLink.z } : null;
       const door = doorPointWorld(b);
       this.geo.set(b.id, { id: b.id, type: b.type, gx: b.gx, gz: b.gz, w: b.w, d: b.d, rot: b.rot, cx, cz, link, door });
-      if (b.type === 'road') this.roads.add(cellKey(b.gx, b.gz));
+      if (b.type === 'road' || b.type === 'paved_road') this.roads.add(cellKey(b.gx, b.gz));
       if (b.type === 'park' && link && door) parks.push(b.id);
     }
     this.parks = parks;

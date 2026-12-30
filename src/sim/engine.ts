@@ -1,17 +1,35 @@
 import {
-  ADDONS, BAKERY_CYCLE, BASE_CAP, BUILDING_DEFS, DAY_SECONDS, DAY_START_HOUR, DEMOLISH_REFUND,
-  FARMS, FARM_CYCLES, FIELD_CYCLE, GRID, GROW_SECONDS, HALF_GRID, HOUSE_CAPACITY, LEAVE_SECONDS,
-  MARKETS, MILL_CYCLE, PARK_GROW_BONUS, RESOURCE_KEYS, RES_BY_KEY, SCHOOL_GROW_BONUS, SCHOOL_SEATS,
-  SCHOOL_TAX_BONUS, SLAUGHTER_CYCLE, STARTER_STOCK, START_COINS, STORAGE_CAP, TAX_CYCLE, TAX_PER_POP,
-  TOWN_HALL_CAP, WELL_RADIUS, marketPrice,
+  ADDONS, BAKERY_CYCLE, BASE_CAP, BUILDING_DEFS, CAMP_RADIUS, CAMP_ZONE_RADIUS, DAY_SECONDS, DAY_START_HOUR,
+  DEMOLISH_REFUND, FARMS, FARM_CYCLES, FIELD_CYCLE, FORESTER_PLANT_CYCLE, FORESTER_SMALL_RADIUS, GRID, GROW_SECONDS,
+  HALF_GRID, HOUSE_CAPACITY, LEAVE_SECONDS, MANOR_GROW_BONUS, MANOR_RADIUS, MANOR_TAX_BONUS, MARKETS, MILL_CYCLE,
+  NODE_DEFS, NODE_SCATTER, NODE_STARTER_MARGIN, PARCEL_DEFS, PARCEL_ORDER, PARK_GROW_BONUS,
+  PAVED_ROAD_GROW_BONUS, RESOURCE_KEYS, RES_BY_KEY, SCHOOL_GROW_BONUS, SCHOOL_SEATS, SCHOOL_TAX_BONUS,
+  SLAUGHTER_CYCLE, STARTER_STOCK, START_COINS, STORAGE_CAP, TAX_CYCLE, TAX_PER_POP, TOWN_HALL_CAP, WELL_RADIUS,
+  ZONE_BUILD_INTERVAL, isRoadType, marketPrice, parcelAtCell, parcelCell,
 } from './config';
 import type {
-  AddonType, BakeryMode, Building, BuildingType, CellRef, GoalState, RecipeKey, ResourceKey, Rot, SimEvent,
-  Snapshot, StatusTone, Villager,
+  AddonType, BakeryMode, Building, BuildingType, CellRef, GoalState, NodeType, ParcelId, RecipeKey, ResourceKey,
+  ResourceNode, Rot, SimEvent, Snapshot, StatusTone, Villager, ZoneCell, ZoneType,
 } from './types';
 
-const FOOD_KEYS: ResourceKey[] = ['bread', 'cake', 'meat', 'eggs', 'vegetables', 'pork'];
+const FOOD_KEYS: ResourceKey[] = ['bread', 'cake', 'meat', 'eggs', 'vegetables', 'pork', 'berries', 'fish'];
 const ANIMALS: ResourceKey[] = ['sheep', 'cattle', 'pigs'];
+
+/** Small deterministic PRNG so resource nodes land on the same cells every new game. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function emptyZoneCounts(): Record<ZoneType, number> {
+  return { residential: 0, woodcutting: 0, reforestation: 0, foraging: 0, fishing: 0, patrol: 0 };
+}
 
 export interface PlaceCheck {
   ok: boolean;
@@ -46,6 +64,13 @@ interface EngineState {
   children: number;
   pupils: number;
   growBonus: number;
+  nodes: ResourceNode[];
+  nextNodeId: number;
+  zones: Map<string, ZoneType>;
+  parcels: Record<ParcelId, boolean>;
+  zoneTimer: number;
+  manorHouses: string[];
+  manorSet: Set<string>;
 }
 
 const VILLAGER_NAMES = [
@@ -85,7 +110,7 @@ export function frontDir(rot: Rot): CellRef {
 }
 
 /** Road tiles touching the four edges of a footprint (corners do not count). */
-function adjacentRoadCells(b: Building, roads: Set<string>): CellRef[] {
+function adjacentRoadCells(b: Pick<Building, 'gx' | 'gz' | 'w' | 'd'>, roads: Set<string>): CellRef[] {
   const out: CellRef[] = [];
   for (let x = b.gx; x < b.gx + b.w; x++) {
     for (const z of [b.gz - 1, b.gz + b.d]) {
@@ -149,10 +174,60 @@ export class TownEngine {
       children: 0,
       pupils: 0,
       growBonus: 0,
+      nodes: [],
+      nextNodeId: 1,
+      zones: new Map(),
+      parcels: { north: false, east: false, south: false, west: false },
+      zoneTimer: 0,
+      manorHouses: [],
+      manorSet: new Set(),
     };
     this.buildStarterTown();
+    this.scatterNodes();
     this.step(0);
     this.state.events = [];
+  }
+
+  /** Scatter the island's starting resource nodes outside the starter hamlet. */
+  private scatterNodes(): void {
+    const starter = this.state.buildings;
+    const blocked = new Set<string>();
+    for (const b of starter) {
+      for (let x = b.gx - NODE_STARTER_MARGIN; x < b.gx + b.w + NODE_STARTER_MARGIN; x++) {
+        for (let z = b.gz - NODE_STARTER_MARGIN; z < b.gz + b.d + NODE_STARTER_MARGIN; z++) {
+          blocked.add(cellKey(x, z));
+        }
+      }
+    }
+    const rnd = mulberry32(0xe3b3a7);
+    const taken = new Set<string>();
+    for (const type of Object.keys(NODE_SCATTER) as NodeType[]) {
+      const def = NODE_DEFS[type];
+      let placed = 0;
+      let guard = 0;
+      while (placed < NODE_SCATTER[type] && guard++ < 4000) {
+        const gx = Math.floor(rnd() * GRID);
+        const gz = Math.floor(rnd() * GRID);
+        const key = cellKey(gx, gz);
+        if (blocked.has(key) || this.state.cells.has(key) || taken.has(key)) continue;
+        taken.add(key);
+        this.addNode(type, gx, gz);
+        placed++;
+      }
+    }
+  }
+
+  private addNode(type: NodeType, gx: number, gz: number): ResourceNode {
+    const def = NODE_DEFS[type];
+    const node: ResourceNode = {
+      id: 'n' + this.state.nextNodeId++,
+      type, gx, gz,
+      amount: def.amount,
+      max: def.amount,
+      regrowTimer: 0,
+    };
+    this.state.nodes.push(node);
+    return node;
   }
 
   // ---------------------------------------------------------------- setup
@@ -181,6 +256,8 @@ export class TownEngine {
       staff: 1,
       roadOk: true,
       waterOk: true,
+      pavedRoad: false,
+      zoned: false,
       residents,
       residentTimer: 0,
       leaveTimer: 0,
@@ -195,7 +272,16 @@ export class TownEngine {
       pupils: 0,
     };
     this.state.buildings.push(b);
-    for (let x = gx; x < gx + w; x++) for (let z = gz; z < gz + d; z++) this.state.cells.set(cellKey(x, z), b.id);
+    for (let x = gx; x < gx + w; x++) {
+      for (let z = gz; z < gz + d; z++) {
+        const key = cellKey(x, z);
+        this.state.cells.set(key, b.id);
+        // buildings clear resource nodes on their footprint; only houses keep a zone painted under them
+        if (type !== 'house') this.state.zones.delete(key);
+      }
+    }
+    const covers = (n: ResourceNode): boolean => n.gx >= gx && n.gx < gx + w && n.gz >= gz && n.gz < gz + d;
+    if (this.state.nodes.some(covers)) this.state.nodes = this.state.nodes.filter((n) => !covers(n));
     return b;
   }
 
@@ -211,6 +297,34 @@ export class TownEngine {
 
   get villagers(): Villager[] {
     return this.state.villagers;
+  }
+
+  get nodes(): ResourceNode[] {
+    return this.state.nodes;
+  }
+
+  get parcels(): Record<ParcelId, boolean> {
+    return this.state.parcels;
+  }
+
+  get zoneCells(): ZoneCell[] {
+    const out: ZoneCell[] = [];
+    for (const [k, zone] of this.state.zones) {
+      const i = k.indexOf(',');
+      out.push({ x: Number(k.slice(0, i)), z: Number(k.slice(i + 1)), zone });
+    }
+    return out;
+  }
+
+  zoneAt(gx: number, gz: number): ZoneType | undefined {
+    return this.state.zones.get(cellKey(gx, gz));
+  }
+
+  /** True when (gx, gz) is inside the original island or a surveyed rim parcel. */
+  inTerritory(gx: number, gz: number): boolean {
+    if (gx >= 0 && gx < GRID && gz >= 0 && gz < GRID) return true;
+    const p = parcelAtCell(gx, gz);
+    return p !== null && this.state.parcels[p];
   }
 
   getBuilding(id: string): Building | undefined {
@@ -253,9 +367,15 @@ export class TownEngine {
     const def = BUILDING_DEFS[type];
     const { w, d } = footprintFor(type, rot);
     const base = { w, d, cost: def.cost };
-    if (gx < 0 || gz < 0 || gx + w > GRID || gz + d > GRID) {
-      return { ...base, ok: false, reason: 'Outside the buildable land.' };
+    let locked = false;
+    for (let x = gx; x < gx + w; x++) {
+      for (let z = gz; z < gz + d; z++) {
+        if (this.inTerritory(x, z)) continue;
+        if (parcelAtCell(x, z) !== null) locked = true;
+        else return { ...base, ok: false, reason: 'Outside the buildable land.' };
+      }
     }
+    if (locked) return { ...base, ok: false, reason: 'Outside EmberTowns territory — survey that parcel first.' };
     for (let x = gx; x < gx + w; x++) {
       for (let z = gz; z < gz + d; z++) {
         if (this.state.cells.has(cellKey(x, z))) return { ...base, ok: false, reason: 'That ground is already occupied.' };
@@ -322,6 +442,49 @@ export class TownEngine {
     return { ok: true };
   }
 
+  /** Paint (or clear, with zone === 'none') one cell of a zone. */
+  paintZone(zone: ZoneType | 'none', gx: number, gz: number): { ok: boolean; changed: boolean; reason?: string } {
+    if (!this.inTerritory(gx, gz)) {
+      const reason = parcelAtCell(gx, gz) !== null ? 'Outside EmberTowns territory — survey that parcel first.' : 'Outside the buildable land.';
+      return { ok: false, changed: false, reason };
+    }
+    const key = cellKey(gx, gz);
+    const cur = this.state.zones.get(key);
+    if (zone === 'none') {
+      // clearing is always allowed, even under a building (so a house in a residential zone can be removed from it)
+      if (!cur) return { ok: true, changed: false };
+      this.state.zones.delete(key);
+      return { ok: true, changed: true };
+    }
+    if (this.state.cells.has(key)) return { ok: false, changed: false, reason: 'That cell is occupied by a building.' };
+    if (cur === zone) return { ok: true, changed: false };
+    this.state.zones.set(key, zone);
+    return { ok: true, changed: true };
+  }
+
+  /** Buy a rim parcel: expands the buildable territory and reveals its resource nodes. */
+  buyParcel(id: ParcelId): { ok: boolean; reason?: string; parcel?: ParcelId; nodes?: ResourceNode[] } {
+    const def = PARCEL_DEFS[id];
+    if (!def) return { ok: false, reason: 'Unknown parcel.' };
+    if (this.state.parcels[id]) return { ok: false, reason: def.name + ' is already surveyed.' };
+    if (this.state.coins < def.cost) return { ok: false, reason: 'Not enough coins — need ' + def.cost + '.' };
+    this.state.coins -= def.cost;
+    this.state.parcels[id] = true;
+    const added: ResourceNode[] = [];
+    for (const entry of def.nodes) {
+      const [gx, gz] = parcelCell(id, entry.at);
+      if (this.state.cells.has(cellKey(gx, gz))) continue;
+      if (this.state.nodes.some((n) => n.gx === gx && n.gz === gz)) continue;
+      added.push(this.addNode(entry.type, gx, gz));
+    }
+    this.step(0);
+    this.state.events.push({
+      type: 'toast', tone: 'ok',
+      text: def.name + ' surveyed — ' + added.length + ' resource site' + (added.length === 1 ? '' : 's') + ' and new land added.',
+    });
+    return { ok: true, parcel: id, nodes: added };
+  }
+
   setSpeed(speed: number): void {
     this.state.speed = speed === 4 ? 4 : speed === 2 ? 2 : 1;
   }
@@ -366,19 +529,96 @@ export class TownEngine {
   private step(dt: number): void {
     this.state.time += dt;
     this.refreshEnvironment();
+    this.runZones(dt);
     this.runHouses(dt);
     this.computeWorkforce();
     this.runOtherBuildings(dt);
     this.refreshGoals();
   }
 
-  private refreshEnvironment(): void {
+  /** Node regrowth plus automatic house building inside painted residential zones. */
+  private runZones(dt: number): void {
     const s = this.state;
+    for (const n of s.nodes) {
+      const def = NODE_DEFS[n.type];
+      if (def.regrowEvery > 0 && n.amount < n.max) {
+        n.regrowTimer += dt;
+        if (n.regrowTimer >= def.regrowEvery) {
+          n.regrowTimer -= def.regrowEvery;
+          n.amount = Math.min(n.max, n.amount + 1);
+        }
+      }
+    }
+    let residential = 0;
+    for (const z of s.zones.values()) if (z === 'residential') residential++;
+    if (residential < 4) {
+      s.zoneTimer = 0;
+      return;
+    }
+    s.zoneTimer += dt;
+    if (s.zoneTimer < ZONE_BUILD_INTERVAL) return;
+    const cost = BUILDING_DEFS.house.cost;
+    if (s.coins < cost) return;
     const roads = new Set<string>();
     const wells: Building[] = [];
     for (const b of s.buildings) {
-      if (b.type === 'road') roads.add(cellKey(b.gx, b.gz));
+      if (isRoadType(b.type)) roads.add(cellKey(b.gx, b.gz));
       else if (b.type === 'well') wells.push(b);
+    }
+    const spot = this.findResidentialSpot(roads, wells);
+    if (!spot) return;
+    s.zoneTimer = 0;
+    s.coins -= cost;
+    const house = this.createBuilding('house', spot.gx, spot.gz, 0, false, 0);
+    house.zoned = true;
+    this.refreshEnvironment();
+    s.events.push({ type: 'built', id: house.id, text: 'House raised in the residential zone.' });
+  }
+
+  /** First 2x2 block of residential zone cells that touches a road and is covered by a well. */
+  private findResidentialSpot(roads: Set<string>, wells: Building[]): { gx: number; gz: number } | null {
+    const s = this.state;
+    const cells: Array<{ x: number; z: number }> = [];
+    for (const [k, zone] of s.zones) {
+      if (zone !== 'residential') continue;
+      const i = k.indexOf(',');
+      cells.push({ x: Number(k.slice(0, i)), z: Number(k.slice(i + 1)) });
+    }
+    cells.sort((a, b) => a.z - b.z || a.x - b.x);
+    for (const c of cells) {
+      const gx = c.x;
+      const gz = c.z;
+      let ok = true;
+      for (let x = gx; x < gx + 2 && ok; x++) {
+        for (let z = gz; z < gz + 2 && ok; z++) {
+          if (!this.inTerritory(x, z)) ok = false;
+          else if (s.zones.get(cellKey(x, z)) !== 'residential') ok = false;
+          else if (s.cells.has(cellKey(x, z))) ok = false;
+        }
+      }
+      if (!ok) continue;
+      if (adjacentRoadCells({ gx, gz, w: 2, d: 2 }, roads).length === 0) continue;
+      const ctr = centerOfBuilding({ gx, gz, w: 2, d: 2 });
+      const covered = wells.some((w) => {
+        const wc = centerOfBuilding(w);
+        return Math.hypot(ctr.x - wc.x, ctr.z - wc.z) <= WELL_RADIUS + 1e-6;
+      });
+      if (!covered) continue;
+      return { gx, gz };
+    }
+    return null;
+  }
+
+  private refreshEnvironment(): void {
+    const s = this.state;
+    const roads = new Set<string>();
+    const paved = new Set<string>();
+    const wells: Building[] = [];
+    for (const b of s.buildings) {
+      if (isRoadType(b.type)) {
+        roads.add(cellKey(b.gx, b.gz));
+        if (b.type === 'paved_road') paved.add(cellKey(b.gx, b.gz));
+      } else if (b.type === 'well') wells.push(b);
     }
     const waterUsers: Building[] = [];
     let jobs = 0;
@@ -390,6 +630,7 @@ export class TownEngine {
       const def = BUILDING_DEFS[b.type];
       b.roadLink = def.needsRoad ? pickRoadLink(b, roads) : null;
       b.roadOk = !def.needsRoad || b.roadLink !== null;
+      b.pavedRoad = !!(b.roadLink && paved.has(cellKey(b.roadLink.x, b.roadLink.z)));
       if (def.needsWater) {
         const c = centerOfBuilding(b);
         b.waterOk = wells.some((w) => {
@@ -407,6 +648,25 @@ export class TownEngine {
       if (b.type === 'school' && b.roadOk && b.waterOk) hasOpenSchool = true;
     }
     for (const w of wells) w.supplied = buildingsCoveredByWell(s.buildings, w).length;
+
+    // Manor House monuments project growth and tax influence over nearby houses
+    s.manorHouses = [];
+    s.manorSet.clear();
+    const manors = s.buildings.filter((b) => b.type === 'manor' && b.roadOk);
+    if (manors.length) {
+      for (const h of s.buildings) {
+        if (h.type !== 'house') continue;
+        const hc = centerOfBuilding(h);
+        for (const m of manors) {
+          const mc = centerOfBuilding(m);
+          if (Math.hypot(hc.x - mc.x, hc.z - mc.z) <= MANOR_RADIUS + 1e-6) {
+            s.manorHouses.push(h.id);
+            s.manorSet.add(h.id);
+            break;
+          }
+        }
+      }
+    }
 
     s.cap = BASE_CAP + (hasHall ? TOWN_HALL_CAP : 0) + storageCount * STORAGE_CAP;
     for (const k of RESOURCE_KEYS) {
@@ -426,7 +686,8 @@ export class TownEngine {
       if (b.type !== 'house') continue;
 
       if (b.roadOk && b.waterOk && foodAvailable && b.residents < HOUSE_CAPACITY) {
-        b.residentTimer += dt * (1 + s.growBonus);
+        const bonus = s.growBonus + (s.manorSet.has(b.id) ? MANOR_GROW_BONUS : 0) + (b.pavedRoad ? PAVED_ROAD_GROW_BONUS : 0);
+        b.residentTimer += dt * (1 + bonus);
         if (b.residentTimer >= GROW_SECONDS) {
           b.residentTimer -= GROW_SECONDS;
           b.residents += 1;
@@ -614,6 +875,22 @@ export class TownEngine {
       switch (b.type) {
         case 'road':
           b.active = true; b.tone = 'ok'; b.status = 'Packed dirt road'; b.progress = 0; break;
+        case 'paved_road':
+          b.active = true; b.tone = 'ok'; b.status = 'Paved stone road'; b.progress = 0; break;
+        case 'manor': {
+          b.progress = 0;
+          b.recipe = '';
+          if (!b.roadOk) this.setStall(b, 'Needs a road connection', 'blocked');
+          else {
+            b.active = true;
+            b.tone = 'ok';
+            const n = this.state.manorHouses.length;
+            b.status = n > 0
+              ? 'Estate seat — ' + n + ' house' + (n === 1 ? '' : 's') + ' in influence (+' + Math.round(MANOR_GROW_BONUS * 100) + '% growth, +' + n * MANOR_TAX_BONUS + ' coins per tax)'
+              : 'Estate seat — no houses within ' + MANOR_RADIUS + ' tiles yet';
+          }
+          break;
+        }
         case 'wall':
           b.active = true; b.tone = 'ok'; b.status = 'Wall torch burning'; b.progress = 0; break;
         case 'gatehouse':
@@ -668,6 +945,11 @@ export class TownEngine {
         this.runMarket(b, dt); break;
       case 'school': this.runSchool(b); break;
       case 'town_hall': this.runTownHall(b, dt); break;
+      case 'lumber_camp': this.runCamp(b, dt, 'forest', 'woodcutting'); break;
+      case 'stonecutter_camp': this.runCamp(b, dt, 'stone', null); break;
+      case 'gathering_hut': this.runCamp(b, dt, 'berries', 'foraging'); break;
+      case 'fishing_hut': this.runCamp(b, dt, 'fish', 'fishing'); break;
+      case 'forester_camp': this.runForester(b, dt); break;
       default:
         if (def.jobs > 0) this.setStall(b, 'Waiting', 'idle');
     }
@@ -863,11 +1145,12 @@ export class TownEngine {
 
   private runTownHall(b: Building, dt: number): void {
     const pupils = this.state.pupils;
-    const tax = Math.max(1, Math.round(this.state.pop * TAX_PER_POP)) + pupils * SCHOOL_TAX_BONUS;
+    const manor = this.state.manorHouses.length;
+    const tax = Math.max(1, Math.round(this.state.pop * TAX_PER_POP)) + pupils * SCHOOL_TAX_BONUS + manor * MANOR_TAX_BONUS;
     b.active = true;
     b.tone = 'ok';
     b.recipe = '';
-    b.status = 'Collecting taxes (+' + tax + ' coins every ' + TAX_CYCLE + 's)' + (pupils > 0 ? ' · ' + pupils + ' pupils at school' : '');
+    b.status = 'Collecting taxes (+' + tax + ' coins every ' + TAX_CYCLE + 's)' + (pupils > 0 ? ' · ' + pupils + ' pupils at school' : '') + (manor > 0 ? ' · +' + manor * MANOR_TAX_BONUS + ' from the Manor House' : '');
     b.progress += (dt * b.staff) / TAX_CYCLE;
     if (b.progress >= 1) {
       this.state.coins += tax;
@@ -875,6 +1158,118 @@ export class TownEngine {
       b.cycles += 1;
       b.progress = 0;
     }
+  }
+
+  /** Nearest harvestable node of a type: nodes in the matching zone are preferred within the wider zone radius. */
+  private findWorkNode(camp: Building, nodeType: NodeType, zone: ZoneType | null): ResourceNode | null {
+    const c = centerOfBuilding(camp);
+    let best: ResourceNode | null = null;
+    let bestZoned = false;
+    let bestD = Infinity;
+    for (const n of this.state.nodes) {
+      if (n.type !== nodeType || n.amount <= 0) continue;
+      const nx = n.gx + 0.5 - HALF_GRID;
+      const nz = n.gz + 0.5 - HALF_GRID;
+      const d = Math.hypot(nx - c.x, nz - c.z);
+      const zoned = zone !== null && this.state.zones.get(cellKey(n.gx, n.gz)) === zone && d <= CAMP_ZONE_RADIUS + 1e-6;
+      const near = d <= CAMP_RADIUS + 1e-6;
+      if (!zoned && !near) continue;
+      if (zoned && !bestZoned) {
+        best = n; bestZoned = true; bestD = d;
+        continue;
+      }
+      if (zoned === bestZoned && d < bestD - 1e-9) {
+        best = n; bestD = d;
+      }
+    }
+    return best;
+  }
+
+  private runCamp(b: Building, dt: number, nodeType: NodeType, zone: ZoneType | null): void {
+    const def = NODE_DEFS[nodeType];
+    const out = def.resource;
+    if (!this.room(out, def.yield)) {
+      this.setStall(b, 'Storage full — waiting for room', 'blocked');
+      return;
+    }
+    const node = this.findWorkNode(b, nodeType, zone);
+    if (!node) {
+      b.recipe = '';
+      const wait = nodeType === 'stone'
+        ? 'Waiting for a stone outcrop within ' + CAMP_RADIUS + ' tiles'
+        : 'Waiting for ' + def.name.toLowerCase() + ' within ' + CAMP_RADIUS + ' tiles (or a ' + zone + ' zone within ' + CAMP_ZONE_RADIUS + ')';
+      this.setStall(b, wait, 'idle');
+      return;
+    }
+    const verb = nodeType === 'forest' ? 'Felling forest' : nodeType === 'stone' ? 'Quarrying stone' : nodeType === 'berries' ? 'Picking berries' : 'Netting fish';
+    b.active = true;
+    b.tone = 'ok';
+    b.recipe = out;
+    b.status = verb + ' at (' + node.gx + ', ' + node.gz + ')';
+    b.progress += (dt * b.staff) / def.cycle;
+    if (b.progress < 1) return;
+    b.progress = 0;
+    const take = Math.min(def.yield, node.amount);
+    node.amount -= take;
+    this.addRes(out, take);
+    b.cycles += 1;
+    b.totalProduced += take;
+    if (node.amount <= 0 && def.regrowEvery <= 0) {
+      this.state.nodes = this.state.nodes.filter((n) => n.id !== node.id);
+    }
+  }
+
+  private runForester(b: Building, dt: number): void {
+    const s = this.state;
+    const c = centerOfBuilding(b);
+    const hasNode = new Set(s.nodes.map((n) => cellKey(n.gx, n.gz)));
+    const freeAt = (x: number, z: number): boolean => {
+      const key = cellKey(x, z);
+      return this.inTerritory(x, z) && !s.cells.has(key) && !hasNode.has(key);
+    };
+    const zoned: Array<{ x: number; z: number; d: number }> = [];
+    for (const [k, zone] of s.zones) {
+      if (zone !== 'reforestation') continue;
+      const i = k.indexOf(',');
+      const x = Number(k.slice(0, i));
+      const z = Number(k.slice(i + 1));
+      if (!freeAt(x, z)) continue;
+      const d = Math.hypot(x + 0.5 - HALF_GRID - c.x, z + 0.5 - HALF_GRID - c.z);
+      if (d <= CAMP_ZONE_RADIUS + 1e-6) zoned.push({ x, z, d });
+    }
+    zoned.sort((a, b) => a.d - b.d || a.z - b.z || a.x - b.x);
+    let cell: { x: number; z: number } | null = zoned.length ? { x: zoned[0].x, z: zoned[0].z } : null;
+    let inZone = cell !== null;
+    if (!cell) {
+      const cx = b.gx + b.w / 2;
+      const cz = b.gz + b.d / 2;
+      let bestD = Infinity;
+      for (let z = b.gz - FORESTER_SMALL_RADIUS; z < b.gz + b.d + FORESTER_SMALL_RADIUS; z++) {
+        for (let x = b.gx - FORESTER_SMALL_RADIUS; x < b.gx + b.w + FORESTER_SMALL_RADIUS; x++) {
+          if (!freeAt(x, z)) continue;
+          const d = Math.hypot(x + 0.5 - cx, z + 0.5 - cz);
+          if (d <= FORESTER_SMALL_RADIUS + 1e-6 && d < bestD - 1e-9) {
+            bestD = d;
+            cell = { x, z };
+          }
+        }
+      }
+    }
+    if (!cell) {
+      b.recipe = '';
+      const hasZones = zoned.length === 0 && [...s.zones.values()].includes('reforestation');
+      this.setStall(b, hasZones ? 'Reforestation zone fully planted' : 'Waiting for a Reforestation zone (or free ground within ' + FORESTER_SMALL_RADIUS + ' tiles)', 'idle');
+      return;
+    }
+    b.active = true;
+    b.tone = 'ok';
+    b.recipe = 'wood';
+    b.status = (inZone ? 'Planting saplings in the reforestation zone' : 'Planting saplings near camp') + ' (' + cell.x + ', ' + cell.z + ')';
+    b.progress += (dt * b.staff) / FORESTER_PLANT_CYCLE;
+    if (b.progress < 1) return;
+    b.progress = 0;
+    this.addNode('forest', cell.x, cell.z);
+    b.cycles += 1;
   }
 
   // ---------------------------------------------------------------- goals
@@ -943,7 +1338,18 @@ export class TownEngine {
       villagers: s.villagers,
       goals: this.goalList(),
       buildings: s.buildings,
+      nodes: s.nodes,
+      zones: this.zoneCells,
+      zoneCounts: this.zoneCounts(),
+      parcels: { ...s.parcels },
+      manor: { radius: MANOR_RADIUS, houses: s.manorHouses.length, houseIds: [...s.manorHouses] },
     };
+  }
+
+  private zoneCounts(): Record<ZoneType, number> {
+    const counts = emptyZoneCounts();
+    for (const z of this.state.zones.values()) counts[z]++;
+    return counts;
   }
 }
 

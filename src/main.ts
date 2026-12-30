@@ -1,9 +1,9 @@
 import './styles.css';
 import { BUILDING_DEFS, GRID, HALF_GRID } from './sim/config';
 import { TownEngine, centerOfBuilding, footprintFor } from './sim/engine';
-import type { AddonType, BakeryMode, Rot, Snapshot } from './sim/types';
+import type { AddonType, BakeryMode, ParcelId, Rot, Snapshot } from './sim/types';
 import type { MapCamera } from './render/camera';
-import { GameWorld, type Tool } from './render/world';
+import { GameWorld, isZoneTool, zoneOfTool, type Tool } from './render/world';
 import { loadSettings, type GraphicsSettings } from './settings';
 import { Hud, type CameraCmd, type ToastTone } from './ui/hud';
 import { MenuUI } from './ui/menu';
@@ -222,6 +222,7 @@ function startGame(): void {
 
 const hud = new Hud({
   onSelectTool: (next) => setTool(next),
+  onBuyParcel: (id) => handleBuyParcel(id),
   onAddon: (id, addon) => handleAddon(id, addon),
   onBakeryMode: (id, mode) => handleBakeryMode(id, mode),
   onDemolish: (id) => handleDemolish(id),
@@ -249,6 +250,14 @@ menu.setGpuInfo(world.getGpuInfo());
 applyGraphicsSettings(settings);
 
 // ---------------------------------------------------------------- HUD plumbing
+
+/** Push the full simulation state (buildings, villagers, nodes, zones, territory) into the 3D world. */
+function syncWorld(): void {
+  world.sync(engine.buildings, engine.villagers);
+  world.syncNodes(engine.nodes);
+  world.syncZones(engine.zoneCells);
+  world.syncTerritory(engine.parcels);
+}
 
 function refreshHudNow(): void {
   const snap = engine.getSnapshot();
@@ -305,6 +314,27 @@ function computeGhost(): void {
     world.updateGhost(null);
     return;
   }
+  if (isZoneTool(tool)) {
+    const p = world.pointerToGround(pointer.x, pointer.y);
+    if (!p) {
+      lastGhost = null;
+      world.updateGhost(null);
+      return;
+    }
+    const gx = Math.floor(p.x + HALF_GRID);
+    const gz = Math.floor(p.z + HALF_GRID);
+    const zone = zoneOfTool(tool);
+    const inTerr = engine.inTerritory(gx, gz);
+    const occupied = !!engine.getBuildingAt(gx, gz);
+    const cur = engine.zoneAt(gx, gz);
+    const valid = inTerr && !occupied && (zone === 'none' ? !!cur : cur !== zone);
+    const reason = !inTerr
+      ? 'Outside EmberTowns territory — survey that parcel first.'
+      : occupied ? 'That cell is occupied by a building.' : undefined;
+    lastGhost = { tool, gx, gz, w: 1, d: 1, rot: 0, valid, shown: true, reason };
+    world.updateGhost({ gx, gz, w: 1, d: 1, rot: 0, valid });
+    return;
+  }
   if (tool === 'demolish') {
     let id = world.pickBuildingId(pointer.x, pointer.y);
     if (!id) {
@@ -337,6 +367,17 @@ function computeGhost(): void {
   world.updateGhost({ gx, gz, w, d, rot, valid: check.ok });
 }
 
+/** Paint or erase one zone cell under the pointer (drag-paint friendly: blocked cells are simply skipped). */
+function paintZoneAt(gx: number, gz: number): void {
+  if (!isZoneTool(tool)) return;
+  const res = engine.paintZone(zoneOfTool(tool), gx, gz);
+  if (res.ok && res.changed) {
+    world.syncZones(engine.zoneCells);
+    refreshHudNow();
+  }
+  computeGhost();
+}
+
 function pointerGroundAnchors(clientX: number, clientY: number): { p: { x: number; z: number } | null; gx: number; gz: number; w: number; d: number } {
   const w = 1;
   const d = 1;
@@ -353,6 +394,12 @@ function pointerGroundAnchors(clientX: number, clientY: number): { p: { x: numbe
 
 function tryPlaceAtPointer(): void {
   if (!tool) return;
+  if (isZoneTool(tool)) {
+    const p = world.pointerToGround(pointer.x, pointer.y);
+    if (!p) return;
+    paintZoneAt(Math.floor(p.x + HALF_GRID), Math.floor(p.z + HALF_GRID));
+    return;
+  }
   if (tool === 'demolish') {
     const id = demolishTargetId ?? world.pickBuildingId(pointer.x, pointer.y);
     if (!id) {
@@ -374,10 +421,22 @@ function tryPlaceAtPointer(): void {
     return;
   }
   const builtType = tool;
-  world.sync(engine.buildings, engine.villagers);
+  syncWorld();
   drainSimEvents();
   refreshHudNow();
-  if (builtType !== 'road') hud.showToast(`${BUILDING_DEFS[builtType].name} built.`, 'ok');
+  if (builtType !== 'road' && builtType !== 'paved_road') hud.showToast(`${BUILDING_DEFS[builtType].name} built.`, 'ok');
+  computeGhost();
+}
+
+function handleBuyParcel(id: ParcelId): void {
+  const res = engine.buyParcel(id);
+  if (!res.ok) {
+    hud.showToast(res.reason ?? 'Cannot survey that parcel.', 'warn');
+    return;
+  }
+  syncWorld();
+  drainSimEvents();
+  refreshHudNow();
   computeGhost();
 }
 
@@ -390,7 +449,7 @@ function handleAddon(id: string, addon: AddonType): void {
     hud.showToast(res.reason ?? 'Cannot add that yard.', 'warn');
     return;
   }
-  world.sync(engine.buildings, engine.villagers);
+  syncWorld();
   drainSimEvents();
   refreshHudNow();
 }
@@ -422,7 +481,7 @@ function handleDemolish(id: string): void {
   }
   hud.showToast(res.refund > 0 ? `${name} demolished · +${res.refund} 🪙 refund` : `${name} demolished.`, res.refund > 0 ? 'ok' : 'info');
   drainSimEvents();
-  world.sync(engine.buildings, engine.villagers);
+  syncWorld();
   refreshHudNow();
   computeGhost();
 }
@@ -478,9 +537,9 @@ canvas.addEventListener('pointerdown', (e) => {
   if (e.button === 0 && tool) {
     computeGhost();
     tryPlaceAtPointer();
-    if (tool === 'road' || tool === 'wall') {
+    if (tool === 'road' || tool === 'wall' || tool === 'paved_road' || isZoneTool(tool)) {
       painting = true;
-      paintKey = cellKeyAt(e.clientX, e.clientY);
+      paintKey = isZoneTool(tool) ? '' : cellKeyAt(e.clientX, e.clientY);
       dragPointerId = e.pointerId;
       try {
         canvas.setPointerCapture(e.pointerId);
@@ -520,15 +579,28 @@ canvas.addEventListener('pointermove', (e) => {
     else world.cam.rotateBy(dx * 0.006, dy * 0.004);
     return;
   }
-  if (painting && (tool === 'road' || tool === 'wall')) {
+  if (painting && isZoneTool(tool)) {
+    const p = world.pointerToGround(e.clientX, e.clientY);
+    if (p) {
+      const gx = Math.floor(p.x + HALF_GRID);
+      const gz = Math.floor(p.z + HALF_GRID);
+      const key = gx + ',' + gz;
+      if (key !== paintKey) {
+        paintKey = key;
+        paintZoneAt(gx, gz);
+      }
+    }
+    return;
+  }
+  if (painting && (tool === 'road' || tool === 'wall' || tool === 'paved_road')) {
     const key = cellKeyAt(e.clientX, e.clientY);
     if (key && key !== paintKey) {
       paintKey = key;
       const a = pointerGroundAnchors(e.clientX, e.clientY);
-      if (a.p && a.gx >= 0 && a.gz >= 0 && a.gx < GRID && a.gz < GRID) {
+      if (a.p && engine.inTerritory(a.gx, a.gz)) {
         if (!engine.getBuildingAt(a.gx, a.gz) && engine.canPlace(tool, a.gx, a.gz, rot).ok) {
           if (engine.place(tool, a.gx, a.gz, rot).ok) {
-            world.sync(engine.buildings, engine.villagers);
+            syncWorld();
             drainSimEvents();
           }
         }
@@ -648,7 +720,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.code === 'KeyR') {
-    if (tool && tool !== 'demolish') {
+    if (tool && tool !== 'demolish' && !isZoneTool(tool)) {
       rot = ((rot + 1) % 4) as Rot;
       computeGhost();
     }
@@ -689,7 +761,7 @@ const debug: EmberDebug = {
   snapshot: () => engine.getSnapshot(),
   advance(seconds: number): Snapshot {
     engine.advance(seconds);
-    world.sync(engine.buildings, engine.villagers);
+    syncWorld();
     const steps = Math.max(1, Math.min(600, Math.ceil(seconds * 20)));
     const step = seconds / steps;
     for (let i = 0; i < steps; i++) {
@@ -703,7 +775,7 @@ const debug: EmberDebug = {
     return engine.getSnapshot();
   },
   refresh(): void {
-    world.sync(engine.buildings, engine.villagers);
+    syncWorld();
     refreshHudNow();
     renderImmediately();
   },
@@ -777,7 +849,7 @@ function frame(now: number): void {
     world.cam.pitch = df.pitch + Math.sin(realTime * 0.07) * 0.035;
     world.cam.dist = df.dist + Math.sin(realTime * 0.09) * 1.1;
     world.cam.update(dtReal, EMPTY_KEYS);
-    world.sync(engine.buildings, engine.villagers);
+    syncWorld();
     world.update(0, dtReal, simTime, realTime);
   } else {
     world.cam.update(dtReal, keys);
@@ -786,7 +858,7 @@ function frame(now: number): void {
     const simDt = snap.paused ? 0 : dtReal * snap.speed;
     simTime += simDt;
 
-    world.sync(engine.buildings, engine.villagers);
+    syncWorld();
     world.update(simDt, dtReal, simTime, realTime);
     drainSimEvents();
 

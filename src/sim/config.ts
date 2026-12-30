@@ -1,5 +1,6 @@
 import type {
-  AddonDef, BakeryMode, BuildingDef, BuildingType, CategoryId, MarketDef, ResourceDef, ResourceKey,
+  AddonDef, BakeryMode, BuildingDef, BuildingType, CategoryId, MarketDef, NodeDef, NodeType, ParcelDef, ParcelId,
+  ResourceDef, ResourceKey, ZoneDef, ZoneType,
 } from './types';
 
 export const GRID = 28;
@@ -26,6 +27,17 @@ export const TAX_PER_POP = 1.5;
 export const DAY_SECONDS = 180;
 export const DAY_START_HOUR = 7;
 
+// Foundation-style systems (grid-native)
+export const MANOR_RADIUS = 7;
+export const MANOR_GROW_BONUS = 0.25;
+export const MANOR_TAX_BONUS = 1;
+export const PAVED_ROAD_GROW_BONUS = 0.1;
+export const ZONE_BUILD_INTERVAL = 2.5;
+export const CAMP_RADIUS = 6;
+export const CAMP_ZONE_RADIUS = 12;
+export const FORESTER_PLANT_CYCLE = 5;
+export const FORESTER_SMALL_RADIUS = 4;
+
 export const FIELD_CYCLE = 7;
 export const MILL_CYCLE = 5;
 export const BAKERY_CYCLE = 6;
@@ -37,25 +49,35 @@ export const FARM_CYCLES: Record<'sheep_farm' | 'cattle_farm' | 'pig_farm', numb
 export const STARTER_STOCK: Record<ResourceKey, number> = {
   wheat: 8, barley: 8, flour: 4, bread: 6, cake: 0, meat: 2,
   eggs: 2, vegetables: 2, pork: 0, sheep: 0, cattle: 0, pigs: 0,
+  wood: 0, stone: 0, berries: 0, fish: 0,
 };
 
 export const CATEGORIES: Array<{ id: CategoryId; name: string; icon: string }> = [
   { id: 'farming', name: 'Farming', icon: '🌾' },
+  { id: 'extraction', name: 'Extraction', icon: '⛏️' },
   { id: 'production', name: 'Production', icon: '⚙️' },
   { id: 'livestock', name: 'Livestock', icon: '🐄' },
   { id: 'markets', name: 'Markets', icon: '🏪' },
   { id: 'town', name: 'Town', icon: '🏘️' },
   { id: 'roads', name: 'Roads & Walls', icon: '🧱' },
+  { id: 'zones', name: 'Zones', icon: '🗺️' },
+  { id: 'land', name: 'Land', icon: '🏞️' },
 ];
 
 export const BUILD_ORDER: BuildingType[] = [
   'wheat_field', 'barley_field', 'well',
+  'lumber_camp', 'stonecutter_camp', 'forester_camp', 'gathering_hut', 'fishing_hut',
   'mill', 'bakery', 'storage',
   'sheep_farm', 'cattle_farm', 'pig_farm', 'slaughterhouse',
   'general_store', 'meat_market', 'street_vendor', 'community_market',
-  'house', 'school', 'park', 'town_hall',
-  'road', 'wall', 'gatehouse',
+  'house', 'school', 'park', 'town_hall', 'manor',
+  'road', 'paved_road', 'wall', 'gatehouse',
 ];
+
+/** Both packed dirt roads and paved roads count as roads for connections and junctions. */
+export function isRoadType(type: BuildingType): boolean {
+  return type === 'road' || type === 'paved_road';
+}
 
 export const BUILDING_DEFS: Record<BuildingType, BuildingDef> = {
   road: {
@@ -63,6 +85,12 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDef> = {
     needsRoad: false, needsWater: false,
     desc: 'Packed dirt road. Click or drag to paint a road; every road-side building gets a connector path so villagers can walk to work, school and the park, and carts can haul goods.',
     anim: 'Villagers, children and produce carts travel along connected dirt roads and their connector paths.',
+  },
+  paved_road: {
+    type: 'paved_road', name: 'Paved Road', icon: '🛤️', category: 'roads', w: 1, d: 1, cost: 9, jobs: 0,
+    needsRoad: false, needsWater: false,
+    desc: 'Dressed stone road. Counts as a road for every connection and auto-shapes junctions with dirt and paved neighbours; houses linked to it grow 10% faster.',
+    anim: 'Cobbles, kerb stones and a centre gutter; carts roll over the stone slabs.',
   },
   wall: {
     type: 'wall', name: 'Stone Wall', icon: '🧱', category: 'roads', w: 1, d: 1, cost: 8, jobs: 0,
@@ -88,6 +116,12 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDef> = {
     desc: 'Heart of EmberTowns. Collects taxes, adds 30 storage and must stand next to a road.',
     anim: 'Clock hands turn, the bell swings, banners and flag wave, lanterns flicker and chimneys smoke.',
   },
+  manor: {
+    type: 'manor', name: 'Manor House', icon: '🏡', category: 'town', w: 3, d: 3, cost: 220, jobs: 1,
+    needsRoad: true, needsWater: false, unique: true,
+    desc: 'Monument of the estate. While it stands beside a road, houses within 7 tiles grow 25% faster and each adds +1 coin to every tax collection.',
+    anim: 'Banners wave, chimney smokes, weather vane turns and lanterns flicker.',
+  },
   school: {
     type: 'school', name: 'School', icon: '🏫', category: 'town', w: 2, d: 2, cost: 120, jobs: 1,
     needsRoad: true, needsWater: true,
@@ -99,6 +133,36 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDef> = {
     needsRoad: true, needsWater: false,
     desc: 'Green park with a duck pond and two benches (2 seats each) around the water. Households grow 25% faster while a park is open; villagers and children come here to sit and play.',
     anim: 'Ducks paddle across the pond, ripples spread, bunting sways and villagers sit on the benches.',
+  },
+  lumber_camp: {
+    type: 'lumber_camp', name: 'Lumber Camp', icon: '🪓', category: 'extraction', w: 2, d: 2, cost: 60, jobs: 1,
+    needsRoad: true, needsWater: false,
+    desc: 'Fells forest nodes within 6 tiles — or anywhere in a Woodcutting zone up to 12 tiles away — producing 2 wood every 5s. Depleted forests vanish; plant new ones with a Forester Camp.',
+    anim: 'Two-man saw works a log on the trestle, wood chips fly and the campfire smokes.',
+  },
+  stonecutter_camp: {
+    type: 'stonecutter_camp', name: 'Stonecutter Camp', icon: '⛏️', category: 'extraction', w: 2, d: 2, cost: 80, jobs: 1,
+    needsRoad: true, needsWater: false,
+    desc: 'Quarries stone outcrops within 6 tiles, producing 2 stone every 6s. Outcrops are exhausted after 10 loads.',
+    anim: 'Pick swings at the rock face, chips scatter and the hoist pulley turns.',
+  },
+  forester_camp: {
+    type: 'forester_camp', name: 'Forester Camp', icon: '🌱', category: 'extraction', w: 2, d: 2, cost: 70, jobs: 1,
+    needsRoad: true, needsWater: false,
+    desc: 'Plants a new forest node every 5s on a free cell inside a Reforestation zone up to 12 tiles away (or on free ground within 4 tiles of the camp). Pair it with a Lumber Camp for renewable wood.',
+    anim: 'Forester swings a hoe, saplings sway and the watering can tips.',
+  },
+  gathering_hut: {
+    type: 'gathering_hut', name: 'Gathering Hut', icon: '🧺', category: 'extraction', w: 2, d: 2, cost: 55, jobs: 1,
+    needsRoad: true, needsWater: false,
+    desc: 'Picks berries from berry bushes within 6 tiles — or in a Foraging zone up to 12 tiles away — 1 berry every 4s. Bushes regrow over time and berries feed your households.',
+    anim: 'Basket swings, bushes rustle and the hut chimney smokes.',
+  },
+  fishing_hut: {
+    type: 'fishing_hut', name: 'Fishing Hut', icon: '🎣', category: 'extraction', w: 2, d: 2, cost: 65, jobs: 1,
+    needsRoad: true, needsWater: false,
+    desc: 'Nets fish from shoals within 6 tiles — or in a Fishing zone up to 12 tiles away — 1 fish every 5s. Shoals restock over time and fish feed your households.',
+    anim: 'Fishing rod casts and bobs, the float dips and the drying net sways.',
   },
   wheat_field: {
     type: 'wheat_field', name: 'Wheat Field', icon: '🌾', category: 'farming', w: 3, d: 2, cost: 50, jobs: 1,
@@ -215,6 +279,10 @@ export const RESOURCES: ResourceDef[] = [
   { key: 'sheep', name: 'Sheep', icon: '🐑', group: 'livestock' },
   { key: 'cattle', name: 'Cattle', icon: '🐄', group: 'livestock' },
   { key: 'pigs', name: 'Pigs', icon: '🐖', group: 'livestock' },
+  { key: 'wood', name: 'Wood', icon: '🪵', group: 'materials' },
+  { key: 'stone', name: 'Stone', icon: '🪨', group: 'materials' },
+  { key: 'berries', name: 'Berries', icon: '🫐', group: 'food', basePrice: 4 },
+  { key: 'fish', name: 'Fish', icon: '🐟', group: 'food', basePrice: 5 },
 ];
 export const RESOURCE_KEYS = RESOURCES.map((r) => r.key);
 export const RES_BY_KEY: Record<ResourceKey, ResourceDef> = Object.fromEntries(
@@ -255,3 +323,106 @@ export function marketPrice(type: BuildingType, item: ResourceKey): number {
 export const BAKERY_MODE_LABEL: Record<BakeryMode, string> = {
   auto: 'Auto', bread: 'Bread', cake: 'Cake',
 };
+
+// ---------------------------------------------------------------- resource nodes (Phase 1)
+
+export const NODE_ORDER: NodeType[] = ['forest', 'stone', 'berries', 'fish'];
+
+export const NODE_DEFS: Record<NodeType, NodeDef> = {
+  forest: {
+    type: 'forest', name: 'Forest', icon: '🌲', resource: 'wood', yield: 2, cycle: 5, amount: 24, regrowEvery: 0,
+    desc: 'A stand of trees. Lumber Camps fell it for wood; Forester Camps plant new forest.',
+  },
+  stone: {
+    type: 'stone', name: 'Stone Outcrop', icon: '🪨', resource: 'stone', yield: 2, cycle: 6, amount: 20, regrowEvery: 0,
+    desc: 'Weathered rock. Stonecutter Camps quarry it for stone.',
+  },
+  berries: {
+    type: 'berries', name: 'Berry Bushes', icon: '🫐', resource: 'berries', yield: 1, cycle: 4, amount: 8, regrowEvery: 9,
+    desc: 'Wild berry bushes. Gathering Huts pick them; the bushes regrow over time.',
+  },
+  fish: {
+    type: 'fish', name: 'Fish Shoal', icon: '🐟', resource: 'fish', yield: 1, cycle: 5, amount: 8, regrowEvery: 11,
+    desc: 'A spring-fed shoal. Fishing Huts net fish; the shoal restocks over time.',
+  },
+};
+
+/** How many nodes the island scatters at the start of a new game. */
+export const NODE_SCATTER: Record<NodeType, number> = { forest: 12, stone: 6, berries: 7, fish: 4 };
+/** Cells within this Chebyshev distance of the starter buildings stay free of nodes. */
+export const NODE_STARTER_MARGIN = 2;
+
+// ---------------------------------------------------------------- zones (Phase 1)
+
+export const ZONE_ORDER: ZoneType[] = ['residential', 'woodcutting', 'reforestation', 'foraging', 'fishing', 'patrol'];
+
+export const ZONE_DEFS: Record<ZoneType, ZoneDef> = {
+  residential: {
+    id: 'residential', name: 'Residential', icon: '🏘️', color: '#e8b04b',
+    desc: 'Paint homes here: houses rise automatically on road-side 2x2 spots inside the zone that are within 6 tiles of a well (80 coins each).',
+  },
+  woodcutting: {
+    id: 'woodcutting', name: 'Woodcutting', icon: '🪵', color: '#b9773a',
+    desc: 'Mark forest to fell: Lumber Camps reach forest nodes in a Woodcutting zone up to 12 tiles away and chop them first.',
+  },
+  reforestation: {
+    id: 'reforestation', name: 'Reforestation', icon: '🌱', color: '#5f9f58',
+    desc: 'Plant here: Forester Camps plant new forest nodes on empty cells in a Reforestation zone up to 12 tiles away.',
+  },
+  foraging: {
+    id: 'foraging', name: 'Foraging', icon: '🫐', color: '#a070c0',
+    desc: 'Gathering ground: Gathering Huts reach berry bushes in a Foraging zone up to 12 tiles away.',
+  },
+  fishing: {
+    id: 'fishing', name: 'Fishing', icon: '🐟', color: '#5b93cc',
+    desc: 'Fishing water: Fishing Huts reach shoals in a Fishing zone up to 12 tiles away.',
+  },
+  patrol: {
+    id: 'patrol', name: 'Patrol', icon: '🛡️', color: '#cc6152',
+    desc: 'Patrol beat for the town watch: painted cells are reserved for guards and gatehouse patrols (light and heavy fortification arrive with walls in Phase 5).',
+  },
+};
+
+// ---------------------------------------------------------------- territory parcels (Phase 1)
+
+export const PARCEL_ORDER: ParcelId[] = ['north', 'east', 'south', 'west'];
+
+export const PARCEL_DEFS: Record<ParcelId, ParcelDef> = {
+  north: {
+    id: 'north', name: 'North Ridge', icon: '🌲', cost: 110,
+    nodes: [{ type: 'forest', at: 4 }, { type: 'forest', at: 9 }, { type: 'stone', at: 15 }, { type: 'berries', at: 21 }],
+    desc: 'Survey the ridge along the north rim: +28 buildable tiles and 2 forest sites, a stone outcrop and berry bushes.',
+  },
+  east: {
+    id: 'east', name: 'East Glebe', icon: '🪨', cost: 130,
+    nodes: [{ type: 'stone', at: 4 }, { type: 'forest', at: 9 }, { type: 'stone', at: 15 }, { type: 'berries', at: 21 }],
+    desc: 'Survey the glebe along the east rim: +28 buildable tiles, 2 stone outcrops, a forest site and berry bushes.',
+  },
+  south: {
+    id: 'south', name: 'South Meadow', icon: '🫐', cost: 150,
+    nodes: [{ type: 'berries', at: 5 }, { type: 'forest', at: 10 }, { type: 'berries', at: 16 }, { type: 'fish', at: 22 }],
+    desc: 'Survey the meadow along the south rim: +28 buildable tiles, berry bushes, a forest site and a fish shoal.',
+  },
+  west: {
+    id: 'west', name: 'West Croft', icon: '🌊', cost: 170,
+    nodes: [{ type: 'forest', at: 5 }, { type: 'fish', at: 11 }, { type: 'forest', at: 16 }, { type: 'berries', at: 22 }],
+    desc: 'Survey the croft along the west rim: +28 buildable tiles, 2 forest sites, a fish shoal and berry bushes.',
+  },
+};
+
+/** True when (x, z) is one of the 28 rim cells of a surveyable parcel (not a corner). */
+export function parcelAtCell(x: number, z: number): ParcelId | null {
+  if (z === -1 && x >= 0 && x < GRID) return 'north';
+  if (z === GRID && x >= 0 && x < GRID) return 'south';
+  if (x === -1 && z >= 0 && z < GRID) return 'west';
+  if (x === GRID && z >= 0 && z < GRID) return 'east';
+  return null;
+}
+
+/** The grid cell of a parcel's bonus node / rim tile at offset `at` along its side. */
+export function parcelCell(id: ParcelId, at: number): [number, number] {
+  if (id === 'north') return [at, -1];
+  if (id === 'east') return [GRID, at];
+  if (id === 'south') return [at, GRID];
+  return [-1, at];
+}

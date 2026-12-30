@@ -1,17 +1,19 @@
 export type BuildingType =
-  | 'road' | 'wall' | 'gatehouse' | 'house' | 'town_hall' | 'school' | 'park'
+  | 'road' | 'paved_road' | 'wall' | 'gatehouse' | 'house' | 'town_hall' | 'school' | 'park' | 'manor'
   | 'wheat_field' | 'barley_field' | 'well'
   | 'mill' | 'bakery' | 'storage'
   | 'sheep_farm' | 'cattle_farm' | 'pig_farm' | 'slaughterhouse'
+  | 'lumber_camp' | 'stonecutter_camp' | 'forester_camp' | 'gathering_hut' | 'fishing_hut'
   | 'general_store' | 'meat_market' | 'street_vendor' | 'community_market';
 
-export type CategoryId = 'farming' | 'production' | 'livestock' | 'markets' | 'town' | 'roads';
+export type CategoryId = 'farming' | 'extraction' | 'production' | 'livestock' | 'markets' | 'town' | 'roads' | 'zones' | 'land';
 export type Rot = 0 | 1 | 2 | 3;
 
 export type ResourceKey =
   | 'wheat' | 'barley' | 'flour' | 'bread' | 'cake'
   | 'meat' | 'eggs' | 'vegetables' | 'pork'
-  | 'sheep' | 'cattle' | 'pigs';
+  | 'sheep' | 'cattle' | 'pigs'
+  | 'wood' | 'stone' | 'berries' | 'fish';
 
 export type AddonType = 'none' | 'coop' | 'garden' | 'pig_stall';
 export type BuiltAddon = Exclude<AddonType, 'none'>;
@@ -50,7 +52,7 @@ export interface ResourceDef {
   key: ResourceKey;
   name: string;
   icon: string;
-  group: 'grain' | 'food' | 'livestock';
+  group: 'grain' | 'food' | 'livestock' | 'materials';
   basePrice?: number;
 }
 
@@ -97,6 +99,10 @@ export interface Building {
   staff: number;
   roadOk: boolean;
   waterOk: boolean;
+  /** True when the linked road tile is a paved road (+10% growth for houses). */
+  pavedRoad: boolean;
+  /** True when the house was raised automatically by a residential zone. */
+  zoned: boolean;
   residents: number;
   residentTimer: number;
   leaveTimer: number;
@@ -128,6 +134,67 @@ export interface SimEvent {
   amount?: number;
 }
 
+// ---------------------------------------------------------------- zones, nodes, parcels
+
+export type ZoneType = 'residential' | 'woodcutting' | 'reforestation' | 'foraging' | 'fishing' | 'patrol';
+
+export interface ZoneDef {
+  id: ZoneType;
+  name: string;
+  icon: string;
+  /** Overlay / swatch colour. */
+  color: string;
+  /** Short one-line description used on the card and in the tool hint. */
+  desc: string;
+}
+
+export interface ZoneCell {
+  x: number;
+  z: number;
+  zone: ZoneType;
+}
+
+export type NodeType = 'forest' | 'stone' | 'berries' | 'fish';
+
+export interface NodeDef {
+  type: NodeType;
+  name: string;
+  icon: string;
+  /** Resource produced when harvested. */
+  resource: ResourceKey;
+  /** Units produced (and taken from the node) per work cycle. */
+  yield: number;
+  /** Seconds per work cycle for a camp harvesting this node. */
+  cycle: number;
+  /** Starting (and maximum) amount stored on the node. */
+  amount: number;
+  /** Seconds to regenerate 1 unit; 0 means the node never regrows and is removed when depleted. */
+  regrowEvery: number;
+  desc: string;
+}
+
+export interface ResourceNode {
+  id: string;
+  type: NodeType;
+  gx: number;
+  gz: number;
+  amount: number;
+  max: number;
+  regrowTimer: number;
+}
+
+export type ParcelId = 'north' | 'east' | 'south' | 'west';
+
+export interface ParcelDef {
+  id: ParcelId;
+  name: string;
+  icon: string;
+  cost: number;
+  /** Bonus resource nodes revealed when the parcel is surveyed. */
+  nodes: Array<{ type: NodeType; at: number }>;
+  desc: string;
+}
+
 export interface Snapshot {
   coins: number;
   time: number;
@@ -152,4 +219,9 @@ export interface Snapshot {
   villagers: Villager[];
   goals: GoalState[];
   buildings: Building[];
+  nodes: ResourceNode[];
+  zones: ZoneCell[];
+  zoneCounts: Record<ZoneType, number>;
+  parcels: Record<ParcelId, boolean>;
+  manor: { radius: number; houses: number; houseIds: string[] };
 }
