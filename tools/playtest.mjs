@@ -290,9 +290,9 @@ async function runDesktop() {
     } catch (e) {
       px = String(e);
     }
-    return { generated: s.generatedFrames, renderFps: s.renderFps, fps: s.fps, overlayW: o.width, overlayH: o.height, px, fpsHiddenAttr: document.getElementById('fps-counter').hidden };
+    return { generated: s.generatedFrames, renderFps: s.renderFps, fps: s.fps, overlayW: o.width, overlayH: o.height, overlayPointerEvents: getComputedStyle(o).pointerEvents, px, fpsHiddenAttr: document.getElementById('fps-counter').hidden };
   });
-  check('Frame Generation 2× renders 3D at half rate and composites blended frames into the 2D overlay', fgProbe.generated >= 2 && Array.isArray(fgProbe.px) && fgProbe.px[3] === 255 && fgProbe.px[0] + fgProbe.px[1] + fgProbe.px[2] > 45 && fgProbe.overlayW > 0 && fgProbe.overlayH > 0 && fgProbe.renderFps <= fgProbe.fps && fgProbe.fpsHiddenAttr === false, JSON.stringify(fgProbe));
+  check('Frame Generation 2× renders 3D at half rate and composites blended frames into a click-through 2D overlay', fgProbe.generated >= 2 && Array.isArray(fgProbe.px) && fgProbe.px[3] === 255 && fgProbe.px[0] + fgProbe.px[1] + fgProbe.px[2] > 45 && fgProbe.overlayW > 0 && fgProbe.overlayH > 0 && fgProbe.overlayPointerEvents === 'none' && fgProbe.renderFps <= fgProbe.fps && fgProbe.fpsHiddenAttr === false, JSON.stringify(fgProbe));
   await shot('desktop-00-framegen.png', 150);
 
   await page.locator('#set-framegen').selectOption('off');
@@ -304,7 +304,7 @@ async function runDesktop() {
     hint: document.getElementById('framegen-hint').textContent,
     activeCards: document.querySelectorAll('#preset-list .preset-card.is-active').length,
   }));
-  check('changing a graphics control marks the preset as Custom and stops frame generation', stCustom.s.preset === 'custom' && stCustom.s.frameGen === 'off' && stCustom.s.frameGenActive === false && stCustom.chip.includes('Custom') && stCustom.startChip.includes('Custom') && stCustom.hint.includes('full 3D render') && stCustom.activeCards === 0, JSON.stringify({ preset: stCustom.s.preset, chip: stCustom.chip, activeCards: stCustom.activeCards }));
+  check('changing a graphics control marks the preset as Custom, stops frame generation and leaves other values untouched', stCustom.s.preset === 'custom' && stCustom.s.frameGen === 'off' && stCustom.s.frameGenActive === false && Math.abs(stCustom.s.exposure - 1.07) < 1e-6 && stCustom.chip.includes('Custom') && stCustom.startChip.includes('Custom') && stCustom.hint.includes('full 3D render') && stCustom.activeCards === 0, JSON.stringify({ preset: stCustom.s.preset, exposure: stCustom.s.exposure, chip: stCustom.chip, activeCards: stCustom.activeCards }));
 
   await page.locator("#preset-list [data-preset='680m']").click();
   await sleep(260);
@@ -318,6 +318,12 @@ async function runDesktop() {
   const detected = await ev(() => ({ s: window.__ember.settings(), txt: document.getElementById('detect-result').textContent, active: document.querySelector('#preset-list .preset-card.is-active')?.dataset.preset || '' }));
   check('Detect my GPU applies the closest hardware preset and reports the renderer (SwiftShader falls back to RTX 3060)', detected.s.preset === 'rtx3060' && detected.active === 'rtx3060' && detected.txt.includes('Detected') && detected.txt.includes('RTX 3060') && detected.s.runtime.shadowSize === 2048, JSON.stringify({ preset: detected.s.preset, txt: detected.txt }));
 
+  await page.locator("#preset-list [data-preset='rtx3060']").click();
+  await sleep(300);
+  await page.locator('#set-fpscap').selectOption('0');
+  await sleep(280);
+  const stCap = await ev(() => ({ s: window.__ember.settings(), summary: document.getElementById('settings-summary').textContent, chip: document.getElementById('preset-current').textContent }));
+  check('frame-rate cap can be set to Uncapped and marks the preset as Custom', stCap.s.frameRateCap === 0 && stCap.s.preset === 'custom' && stCap.summary.includes('Uncapped FPS') && stCap.chip.includes('Custom'), JSON.stringify({ cap: stCap.s.frameRateCap, preset: stCap.s.preset }));
   await page.locator("#preset-list [data-preset='rtx3060']").click();
   await sleep(300);
   await page.locator('#settings-modal .modal-head .insp-close').click();
