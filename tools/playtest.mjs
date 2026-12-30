@@ -1,0 +1,1041 @@
+import { chromium } from 'playwright-core';
+import fs from 'node:fs';
+import path from 'node:path';
+import { startStaticServer } from './server.mjs';
+
+const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const root = path.resolve(import.meta.dirname, '..');
+const dist = path.join(root, 'dist');
+const artifacts = path.join(root, 'artifacts');
+fs.mkdirSync(artifacts, { recursive: true });
+if (!fs.existsSync(path.join(dist, 'index.html'))) {
+  console.error('dist/index.html missing - run npm run build first.');
+  process.exit(1);
+}
+
+const LAUNCH_ARGS = ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
+const FOOT = {
+  road: [1, 1], wall: [1, 1], gatehouse: [2, 1], house: [2, 2], town_hall: [4, 3], school: [2, 2], park: [3, 3],
+  wheat_field: [3, 2], barley_field: [3, 2], well: [1, 1], mill: [2, 2], bakery: [2, 2], storage: [2, 2],
+  sheep_farm: [3, 3], cattle_farm: [3, 3], pig_farm: [3, 3], slaughterhouse: [2, 2],
+  general_store: [2, 2], meat_market: [2, 2], street_vendor: [1, 1], community_market: [3, 2],
+};
+const CAT_OF = {
+  wheat_field: 'farming', barley_field: 'farming', well: 'farming',
+  mill: 'production', bakery: 'production', storage: 'production',
+  sheep_farm: 'livestock', cattle_farm: 'livestock', pig_farm: 'livestock', slaughterhouse: 'livestock',
+  general_store: 'markets', meat_market: 'markets', street_vendor: 'markets', community_market: 'markets',
+  house: 'town', town_hall: 'town', school: 'town', park: 'town', road: 'roads', wall: 'roads', gatehouse: 'roads',
+};
+const ALL_TYPES = Object.keys(FOOT);
+
+const report = {
+  startedAt: new Date().toISOString(), checks: [], screenshots: [], animation: {}, resourcesAfterChain: null,
+  consoleErrors: [], pageErrors: [], consoleWarnings: [], mobile: {},
+};
+let passCount = 0;
+let failCount = 0;
+function check(name, ok, detail = '') {
+  report.checks.push({ name, ok: !!ok, detail: String(detail) });
+  if (ok) passCount += 1; else failCount += 1;
+  console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (detail ? '  - ' + detail : ''));
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const varies = (vals, eps = 1e-4) => {
+  const nums = vals.filter((v) => typeof v === 'number' && Number.isFinite(v));
+  if (nums.length < 2) return false;
+  return Math.max(...nums) - Math.min(...nums) > eps;
+};
+const round = (v) => (typeof v === 'number' ? Math.round(v * 1e4) / 1e4 : v);
+
+const srv = await startStaticServer(dist);
+const browser = await chromium.launch({ executablePath: EDGE, headless: true, args: LAUNCH_ARGS });
+
+async function runDesktop() {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  page.on('console', (m) => {
+    if (m.type() === 'error') report.consoleErrors.push(m.text());
+    else if (m.type() === 'warning') report.consoleWarnings.push(m.text());
+  });
+  page.on('pageerror', (e) => report.pageErrors.push(e.stack || e.message));
+
+  const ev = (fn, arg) => page.evaluate(fn, arg);
+  const snap = () => ev(() => JSON.parse(JSON.stringify(window.__ember.snapshot())));
+  const probes = () => ev(() => window.__ember.probes());
+  const adv = (sec) => ev((s) => { window.__ember.advance(s); return null; }, sec);
+  const shot = async (name, wait = 280) => {
+    await sleep(wait);
+    await page.screenshot({ path: path.join(artifacts, name) });
+    report.screenshots.push(name);
+    console.log('SHOT  ' + name);
+  };
+  const activeTool = () => ev(() => window.__ember.tool());
+  const ghost = () => ev(() => window.__ember.ghost());
+  const toasts = () => ev(() => Array.from(document.querySelectorAll('#toasts .toast')).map((t) => ({ text: t.textContent || '', cls: t.className })));
+  const readInspector = () => ev(() => {
+    const el = document.getElementById('inspector');
+    if (!el || el.hidden) return { hidden: true, title: '', status: '', text: '', actions: [], addonCards: [], segButtons: [], demolishDisabled: false, demolishText: '' };
+    return {
+      hidden: false,
+      title: el.querySelector('.insp-title h2')?.textContent ?? '',
+      status: el.querySelector('[data-live=status]')?.textContent ?? '',
+      text: (el.textContent || '').replace(/\s+/g, ' '),
+      actions: Array.from(el.querySelectorAll('[data-action]')).map((x) => (x.dataset.action || '') + ':' + (x.dataset.addon || x.dataset.mode || '')),
+      addonCards: Array.from(el.querySelectorAll('.addon-card')).map((x) => x.dataset.addon + (x.classList.contains('is-active') ? '*' : '') + (x.classList.contains('cant-afford') ? '!' : '')),
+      segButtons: Array.from(el.querySelectorAll('.seg-btn')).map((x) => x.dataset.mode + (x.classList.contains('is-active') ? '*' : '')),
+      demolishDisabled: !!el.querySelector('.btn-danger')?.disabled,
+      demolishText: el.querySelector('.btn-danger')?.textContent ?? '',
+    };
+  });
+
+  const panCamera = async (tx, tz) => {
+    await ev(([x, z]) => { window.__ember.cam.tx = x; window.__ember.cam.tz = z; }, [tx, tz]);
+    await sleep(1300);
+  };
+
+  let lastCardCost = 0;
+  async function pickTool(type, rot = 0) {
+    const cur = await activeTool();
+    const cat = CAT_OF[type];
+    const card = page.locator(`#dock-cards [data-type='${type}']`);
+    if (cur !== type) {
+      await page.locator(`#dock-tabs [data-cat='${cat}']`).click();
+      await sleep(140);
+      const costTxt = await card.locator('.card-cost').innerText();
+      lastCardCost = parseInt(costTxt.replace(/[^0-9]/g, ''), 10) || 0;
+      await card.click();
+      await sleep(170);
+    } else {
+      const costTxt = await card.locator('.card-cost').innerText();
+      lastCardCost = parseInt(costTxt.replace(/[^0-9]/g, ''), 10) || 0;
+    }
+    for (let i = 0; i < rot; i++) {
+      await page.keyboard.press('r');
+      await sleep(90);
+    }
+    return activeTool();
+  }
+
+  async function moveToFootprint(gx, gz, w, d) {
+    const pt = await ev(([x, z]) => window.__ember.screenOfWorld(x, z, 0.08), [gx + w / 2 - 14, gz + d / 2 - 14]);
+    await page.mouse.move(pt.x, pt.y);
+    await sleep(360);
+    return pt;
+  }
+
+  async function place(type, gx, gz, rot = 0, opts = {}) {
+    const t = await pickTool(type, rot);
+    const [bw, bd] = FOOT[type];
+    const w = rot % 2 === 0 ? bw : bd;
+    const d = rot % 2 === 0 ? bd : bw;
+    const pt = await moveToFootprint(gx, gz, w, d);
+    const g = await ghost();
+    if (opts.screenshotGhost) await shot(opts.screenshotGhost, 150);
+    const before = await snap();
+    await page.mouse.click(pt.x, pt.y, { button: 'left' });
+    await sleep(320);
+    const s = await snap();
+    const built = s.buildings.find((b) => b.type === type && b.gx === gx && b.gz === gz);
+    check(
+      `place ${type} at (${gx},${gz}) rot ${rot}`,
+      t === type && !!g && g.gx === gx && g.gz === gz && g.w === w && g.d === d && g.valid === true && !!built && s.coins === before.coins - lastCardCost,
+      `tool=${t} ghost=${JSON.stringify(g)} coins ${before.coins}->${s.coins} (cost ${lastCardCost})` + (built ? ` id=${built.id}` : ' NOT BUILT'),
+    );
+    return built || { id: `missing-${type}-${gx}-${gz}`, type, gx, gz, missing: true };
+  }
+
+  async function selectByClick(id, ys = [1.0, 1.5, 0.6, 2.0, 0.3]) {
+    for (const y of ys) {
+      const pt = await ev(([bid, yy]) => window.__ember.screenOfBuilding(bid, yy), [id, y]);
+      if (!pt) return null;
+      await page.mouse.move(pt.x, pt.y);
+      await sleep(90);
+      await page.mouse.click(pt.x, pt.y, { button: 'left' });
+      await sleep(240);
+      const sel = await ev(() => window.__ember.probes().selected);
+      if (sel === id) return { y, pt };
+    }
+    return null;
+  }
+
+  const earned = async (need, label) => {
+    let s = await snap();
+    let rounds = 0;
+    while (s.coins < need && rounds < 12) {
+      await adv(75);
+      s = await snap();
+      rounds += 1;
+    }
+    if (rounds > 0) console.log(`INFO  advanced ${rounds * 75}s to afford ${label} (coins now ${s.coins})`);
+    return s;
+  };
+
+  async function addYard(houseId, addon, ys) {
+    const sel = await selectByClick(houseId, ys);
+    if (!sel) { check(`select house ${houseId} for yard ${addon}`, false, 'click did not select house'); return false; }
+    await page.locator(`#inspector [data-action='addon'][data-addon='${addon}']`).click();
+    await sleep(200);
+    await adv(0.15);
+    return true;
+  }
+
+  // ============================================================ 1. boot + initial state
+  const t0 = Date.now();
+  await page.goto(srv.url, { waitUntil: 'load', timeout: 60000 });
+  await page.waitForFunction(() => window.__ember && window.__ember.ready === true, null, { timeout: 120000 });
+  await page.waitForFunction(() => !document.getElementById('boot'), null, { timeout: 30000 });
+  console.log('INFO  booted in ' + (Date.now() - t0) + 'ms');
+  await sleep(700);
+
+  let s = await snap();
+  let p = await probes();
+  check('initial snapshot: coins 600, pop 4, jobs 1, water 2/2, 15 buildings', s.coins === 600 && s.pop === 4 && s.jobs === 1 && s.water.required === 2 && s.water.covered === 2 && s.buildings.length === 15, `coins=${s.coins} pop=${s.pop} jobs=${s.jobs} water=${JSON.stringify(s.water)} buildings=${s.buildings.length}`);
+  check('world created 15 building views', p.viewCount === 15 && Object.keys(p.views).length === 15, `viewCount=${p.viewCount}`);
+  check('traffic walkers active on starter roads', p.traffic.visible > 0, JSON.stringify(p.traffic));
+  const hud0 = await ev(() => ({
+    coins: document.getElementById('stat-coins').textContent,
+    pop: document.getElementById('stat-pop').textContent,
+    jobs: document.getElementById('stat-jobs').textContent,
+    water: document.getElementById('stat-water').textContent,
+    objCount: document.getElementById('objectives-count').textContent,
+    goalItems: document.querySelectorAll('#objectives-list .obj-item').length,
+    ledgerChips: document.querySelectorAll('#ledger .res-chip').length,
+    cards: Array.from(document.querySelectorAll('#dock-cards .build-card')).map((c) => c.dataset.type),
+    tabs: Array.from(document.querySelectorAll('#dock-tabs .dock-tab')).map((c) => c.dataset.cat),
+    inspectorHidden: document.getElementById('inspector').hidden,
+    helpHidden: document.getElementById('help-modal').hidden,
+    overflowX: document.documentElement.scrollWidth - window.innerWidth,
+  }));
+  check('HUD initial values match snapshot', hud0.coins === '600' && hud0.pop === '4 / 8' && hud0.jobs === '4 / 1' && hud0.water === '2 / 2' && hud0.objCount === '0 / 7' && hud0.goalItems === 7, JSON.stringify(hud0));
+  check('dock has 6 category tabs in order', hud0.tabs.join(',') === 'farming,production,livestock,markets,town,roads', hud0.tabs.join(','));
+  check('farming tab shows Wheat Field, Barley Field, Water Well + Demolish', hud0.cards.join(',') === 'wheat_field,barley_field,well,demolish', hud0.cards.join(','));
+  check('ledger lists all 12 resources', hud0.ledgerChips === 12, String(hud0.ledgerChips));
+  check('no horizontal overflow on desktop', hud0.overflowX <= 0, 'overflowX=' + hud0.overflowX);
+  await shot('desktop-01-initial.png', 400);
+
+  // ============================================================ 2. pause / speed
+  await page.keyboard.press('Space');
+  await sleep(260);
+  s = await snap();
+  check('Space pauses simulation', s.paused === true, 'paused=' + s.paused);
+  check('pause button highlighted while paused', (await ev(() => document.querySelector('.speed-btn.is-active')?.dataset.speed)) === '0');
+  await sleep(900);
+  const sFrozen = await snap();
+  check('simulation time frozen while paused', sFrozen.time === s.time, `${s.time} -> ${sFrozen.time}`);
+  await page.locator('.speed-btn[data-speed="4"]').click();
+  await sleep(650);
+  const s4 = await snap();
+  check('4x speed button resumes simulation at 4x', s4.paused === false && s4.speed === 4 && s4.time > sFrozen.time, `paused=${s4.paused} speed=${s4.speed} dt=${round(s4.time - sFrozen.time)}`);
+  check('4x button is the active speed chip', (await ev(() => document.querySelector('.speed-btn.is-active')?.dataset.speed)) === '4');
+  await page.keyboard.press('Space');
+  await sleep(260);
+  s = await snap();
+  check('Space pauses again', s.paused === true, 'paused=' + s.paused);
+
+  // ============================================================ 3. camera controls
+  const cam0 = await ev(() => ({ tx: window.__ember.cam.tx, tz: window.__ember.cam.tz, yaw: window.__ember.cam.yaw, pitch: window.__ember.cam.pitch, dist: window.__ember.cam.dist }));
+  await page.mouse.move(1130, 600);
+  await page.mouse.down();
+  await page.mouse.move(1000, 570, { steps: 6 });
+  await page.mouse.up();
+  await sleep(220);
+  const cam1 = await ev(() => ({ tx: window.__ember.cam.tx, tz: window.__ember.cam.tz, yaw: window.__ember.cam.yaw, pitch: window.__ember.cam.pitch, dist: window.__ember.cam.dist }));
+  check('left-drag pans the map', Math.abs(cam1.tx - cam0.tx) + Math.abs(cam1.tz - cam0.tz) > 0.15, `t=(${round(cam0.tx)},${round(cam0.tz)}) -> (${round(cam1.tx)},${round(cam1.tz)})`);
+  check('left-drag pan does not rotate camera', Math.abs(cam1.yaw - cam0.yaw) < 1e-6 && Math.abs(cam1.pitch - cam0.pitch) < 1e-6);
+  await page.mouse.move(900, 520);
+  await page.mouse.down({ button: 'right' });
+  await page.mouse.move(985, 500, { steps: 5 });
+  await page.mouse.up({ button: 'right' });
+  await sleep(220);
+  const cam2 = await ev(() => ({ tx: window.__ember.cam.tx, tz: window.__ember.cam.tz, yaw: window.__ember.cam.yaw, pitch: window.__ember.cam.pitch, dist: window.__ember.cam.dist }));
+  check('right-drag rotates camera', Math.abs(cam2.yaw - cam1.yaw) > 0.02, `yaw ${round(cam1.yaw)} -> ${round(cam2.yaw)}`);
+  await page.mouse.move(900, 500);
+  await page.mouse.wheel(0, -260);
+  await sleep(240);
+  const cam3 = await ev(() => ({ tx: window.__ember.cam.tx, tz: window.__ember.cam.tz, yaw: window.__ember.cam.yaw, pitch: window.__ember.cam.pitch, dist: window.__ember.cam.dist }));
+  check('mouse wheel zooms in', cam3.dist < cam2.dist - 0.5, `dist ${round(cam2.dist)} -> ${round(cam3.dist)}`);
+  await page.locator('#camera-controls [data-cam="rotl"]').click();
+  await sleep(150);
+  const cam4 = await ev(() => window.__ember.cam.yaw);
+  check('rotate-left camera button turns view', cam4 < cam3.yaw - 0.2, `yaw ${round(cam3.yaw)} -> ${round(cam4)}`);
+  await page.locator('#camera-controls [data-cam="zoomin"]').click();
+  await sleep(150);
+  const cam5 = await ev(() => window.__ember.cam.dist);
+  check('zoom-in camera button zooms', cam5 < cam3.dist - 0.5, `dist ${round(cam3.dist)} -> ${round(cam5)}`);
+  await page.locator('#camera-controls [data-cam="home"]').click();
+  await sleep(150);
+  const camH = await ev(() => ({ tx: window.__ember.cam.tx, tz: window.__ember.cam.tz, yaw: window.__ember.cam.yaw, pitch: window.__ember.cam.pitch, dist: window.__ember.cam.dist }));
+  check('home button resets camera', Math.abs(camH.tx + 0.6) < 1e-6 && Math.abs(camH.tz) < 1e-6 && Math.abs(camH.yaw - 0.68) < 1e-6 && Math.abs(camH.dist - 31) < 1e-6, JSON.stringify(camH));
+  await sleep(1100);
+
+  // ============================================================ 4. house inspector + yards
+  s = await snap();
+  const houses = s.buildings.filter((b) => b.type === 'house');
+  const house1 = houses[0].id;
+  const house2 = houses[1].id;
+  const selH1 = await selectByClick(house1, [1.0, 1.6, 0.6, 2.0]);
+  check('clicking a house selects it', !!selH1 && (await ev(() => window.__ember.probes().selected)) === house1, selH1 ? `hit at y=${selH1.y}` : 'no click selected the house');
+  let insp = await readInspector();
+  check('house inspector opens with title House and 3 yard choices', !insp.hidden && insp.title === 'House' && insp.addonCards.length === 3 && insp.addonCards.map((c) => c.replace(/[*!]/g, '')).join(',') === 'coop,garden,pig_stall', JSON.stringify(insp.addonCards));
+  check('house inspector lists Yard - choose one', insp.text.includes('Yard — choose one'), insp.text.slice(0, 90));
+  await shot('desktop-02-house-inspector.png');
+
+  let before = await snap();
+  await page.locator("#inspector [data-action='addon'][data-addon='coop']").click();
+  await sleep(180);
+  await adv(0.15);
+  s = await snap();
+  let hb = s.buildings.find((b) => b.id === house1);
+  check('clicking Chicken Coop adds coop and charges 30 coins', hb.addon === 'coop' && s.coins === before.coins - 30, `addon=${hb.addon} coins ${before.coins}->${s.coins}`);
+  check('goal add a yard to a house completes', s.goals.find((g) => g.id === 'addon').done === true, JSON.stringify(s.goals.filter((g) => g.done).map((g) => g.id)));
+  p = await probes();
+  check('coop model visible, garden & pig stall hidden', p.views[house1].coopVisible === true && p.views[house1].gardenVisible === false && p.views[house1].pigVisible === false, JSON.stringify({ coop: p.views[house1].coopVisible, garden: p.views[house1].gardenVisible, pig: p.views[house1].pigVisible }));
+  const chickenSamples = [p.views[house1].chickenX];
+  await adv(0.9);
+  chickenSamples.push((await probes()).views[house1].chickenX);
+  await adv(1.1);
+  chickenSamples.push((await probes()).views[house1].chickenX);
+  check('coop chicken moves over time', varies(chickenSamples), chickenSamples.map(round).join(', '));
+  insp = await readInspector();
+  check('inspector marks Coop active', insp.addonCards.includes('coop*') && insp.text.includes('Clear yard'), JSON.stringify(insp.addonCards));
+  await shot('desktop-03-house-coop-active.png');
+
+  // second house: garden -> pig stall -> clear
+  const selH2 = await selectByClick(house2, [1.0, 1.6, 0.6, 2.0]);
+  check('second starter house selectable', !!selH2, selH2 ? `y=${selH2.y}` : 'no');
+  before = await snap();
+  await page.locator("#inspector [data-action='addon'][data-addon='garden']").click();
+  await sleep(180);
+  await adv(0.15);
+  s = await snap();
+  let hb2 = s.buildings.find((b) => b.id === house2);
+  p = await probes();
+  check('clicking Vegetable Garden adds garden for 20 coins', hb2.addon === 'garden' && s.coins === before.coins - 20, `addon=${hb2.addon} coins ${before.coins}->${s.coins}`);
+  check('garden model visible, coop & pig stall hidden', p.views[house2].gardenVisible === true && p.views[house2].coopVisible === false && p.views[house2].pigVisible === false);
+  const plantSamples = [p.views[house2].plantedZ];
+  await adv(0.8);
+  plantSamples.push((await probes()).views[house2].plantedZ);
+  await adv(0.7);
+  plantSamples.push((await probes()).views[house2].plantedZ);
+  check('garden plants sway over time', varies(plantSamples), plantSamples.map(round).join(', '));
+
+  before = await snap();
+  await page.locator("#inspector [data-action='addon'][data-addon='pig_stall']").click();
+  await sleep(180);
+  await adv(0.15);
+  s = await snap();
+  hb2 = s.buildings.find((b) => b.id === house2);
+  p = await probes();
+  check('switching to Pig Stall pays 35 coins and replaces garden', hb2.addon === 'pig_stall' && s.coins === before.coins - 35, `addon=${hb2.addon} coins ${before.coins}->${s.coins}`);
+  check('pig stall model visible, garden & coop hidden', p.views[house2].pigVisible === true && p.views[house2].gardenVisible === false && p.views[house2].coopVisible === false);
+  const pigSamples = [p.views[house2].pigX];
+  await adv(0.9);
+  pigSamples.push((await probes()).views[house2].pigX);
+  await adv(0.9);
+  pigSamples.push((await probes()).views[house2].pigX);
+  check('pig stall pig wanders over time', varies(pigSamples), pigSamples.map(round).join(', '));
+  await shot('desktop-04-house-pig-stall.png');
+
+  before = await snap();
+  await page.locator("#inspector [data-action='addon'][data-addon='none']").click();
+  await sleep(180);
+  await adv(0.15);
+  s = await snap();
+  hb2 = s.buildings.find((b) => b.id === house2);
+  p = await probes();
+  check('Clear yard is free and hides all yard models', hb2.addon === 'none' && s.coins === before.coins && !p.views[house2].coopVisible && !p.views[house2].gardenVisible && !p.views[house2].pigVisible, `addon=${hb2.addon} coins ${before.coins}->${s.coins}`);
+
+  await page.locator('#inspector .insp-close').click();
+  await sleep(220);
+  insp = await readInspector();
+  check('inspector close button closes panel and deselects', insp.hidden && (await ev(() => window.__ember.probes().selected)) === null);
+  // ============================================================ 5. production chain
+  s = await snap();
+  if (!s.paused) { await page.keyboard.press('Space'); await sleep(240); }
+
+  const field = await place('wheat_field', 5, 15);
+  await sleep(140);
+  let goalToasts = (await toasts()).filter((t) => t.cls.includes('tone-goal'));
+  check('placing Wheat Field completes Sow a crop field goal with a toast', goalToasts.some((t) => t.text.includes('Sow a crop field')), goalToasts.map((t) => t.text).join(' | '));
+  s = await snap();
+  check('water stats include the new field (3 of 3 covered)', s.water.required === 3 && s.water.covered === 3, JSON.stringify(s.water));
+  check('objectives panel shows 2 completed requests (yard + field)', (await ev(() => document.getElementById('objectives-count').textContent)) === '2 / 7', await ev(() => document.getElementById('objectives-count').textContent));
+
+  const mill = await place('mill', 13, 16);
+  const bakery = await place('bakery', 15, 16);
+  await sleep(140);
+  goalToasts = (await toasts()).filter((t) => t.cls.includes('tone-goal'));
+  check('placing Mill + Bakery completes Raise a Mill and a Bakery goal', goalToasts.some((t) => t.text.includes('Raise a Mill and a Bakery')), goalToasts.map((t) => t.text).join(' | '));
+  const store = await place('general_store', 10, 16);
+  s = await snap();
+  const millB = s.buildings.find((b) => b.id === mill.id);
+  const bakeryB = s.buildings.find((b) => b.id === bakery.id);
+  const storeB = s.buildings.find((b) => b.id === store.id);
+  check('chain buildings are road-connected and working', millB.roadOk && millB.active && bakeryB.roadOk && bakeryB.active && storeB.roadOk && storeB.active, `mill=${millB.status} | bakery=${bakeryB.status} | store=${storeB.status}`);
+  check('mill started a flour batch from starter grain', millB.pending && millB.recipe === 'wheat' && millB.status.startsWith('Milling'), `${millB.recipe} / ${millB.status}`);
+  check('bakery started a batch from starter flour', bakeryB.pending && (bakeryB.recipe === 'bread' || bakeryB.recipe === 'cake') && bakeryB.status.startsWith('Baking'), `${bakeryB.recipe} / ${bakeryB.status}`);
+  check('objectives panel shows 3 completed requests (yard, field, mill + bakery)', (await ev(() => document.getElementById('objectives-count').textContent)) === '3 / 7', await ev(() => document.getElementById('objectives-count').textContent));
+
+  // invalid placement is rejected without charge
+  before = await snap();
+  {
+    const pt = await ev(() => window.__ember.screenOfWorld(12 - 14, 10 - 14, 0.08));
+    await page.mouse.move(pt.x, pt.y);
+    await sleep(380);
+    const gBad = await ghost();
+    await page.mouse.click(pt.x, pt.y, { button: 'left' });
+    await sleep(280);
+    const sAfter = await snap();
+    const warns = (await toasts()).filter((t) => t.cls.includes('tone-warn'));
+    check('placing on occupied ground is rejected without charge', !!gBad && gBad.valid === false && sAfter.coins === before.coins && sAfter.buildings.length === before.buildings.length && warns.some((t) => t.text.includes('occupied')), `ghost=${JSON.stringify(gBad)} warns=${warns.map((t) => t.text).join(' | ')}`);
+  }
+  // right-click cancels the active tool
+  await page.mouse.move(1160, 600);
+  await sleep(150);
+  await page.mouse.click(1160, 600, { button: 'right' });
+  await sleep(260);
+  check('right-click cancels the build tool', (await activeTool()) === null && (await ghost()) === null && (await ev(() => document.getElementById('tool-hint').hidden)) === true, 'tool=' + (await activeTool()));
+
+  // ============================================================ 6. animated production chain
+  const sampleKeys = async (id, keys) => {
+    const out = {};
+    for (const k of keys) out[k] = [];
+    let pr = await probes();
+    for (const k of keys) out[k].push(pr.views[id] ? pr.views[id][k] : undefined);
+    for (const st of [0.7, 0.95]) {
+      await adv(st);
+      pr = await probes();
+      for (const k of keys) out[k].push(pr.views[id] ? pr.views[id][k] : undefined);
+    }
+    return out;
+  };
+  const thStarter = s.buildings.find((b) => b.type === 'town_hall').id;
+  const chainAnim = {};
+  for (const [name, id, keys] of [
+    ['mill', mill.id, ['rotorAngle', 'rotorSpeed']],
+    ['bakery', bakery.id, ['pinX', 'ovenGlow', 'bakerArm', 'flagZ']],
+    ['general_store', store.id, ['flagZ', 'signAngle', 'goodsY', 'merchantArm', 'shopperX']],
+    ['wheat_field', field.id, ['growth', 'rowTilt', 'rowScaleY', 'scareAngle']],
+    ['town_hall', thStarter, ['bellAngle', 'handAngle', 'flagVertZ']],
+  ]) {
+    const smp = await sampleKeys(id, keys);
+    chainAnim[name] = smp;
+    for (const k of keys) {
+      const vals = smp[k];
+      if (k === 'rotorSpeed') {
+        const last = vals[vals.length - 1];
+        check('mill rotor speeds up while grinding', varies(vals) && typeof last === 'number' && last > 1.8, vals.map(round).join(', '));
+      } else if (k === 'ovenGlow') {
+        const maxV = Math.max(...vals.filter((v) => typeof v === 'number'));
+        check('bakery oven glows and pulses while baking', varies(vals) && maxV > 1.2, vals.map(round).join(', '));
+      } else {
+        check(`${name} ${k} animates`, varies(vals), vals.map(round).join(', '));
+      }
+    }
+  }
+  report.animationChain = chainAnim;
+
+  // ============================================================ 7. economy advance
+  before = await snap();
+  const trafA = (await probes()).traffic;
+  await adv(1.2);
+  const trafB = (await probes()).traffic;
+  check('road traffic walkers move along roads', trafB.visible > 0 && Math.abs(trafB.x - trafA.x) + Math.abs(trafB.z - trafA.z) > 0.05, `${JSON.stringify(trafA)} -> ${JSON.stringify(trafB)}`);
+  await adv(46);
+  s = await snap();
+  report.resourcesAfterChain = { coins: s.coins, coinsBefore: before.coins, soldTotal: s.soldTotal, resources: s.resources, goals: s.goals.map((g) => g.id + ':' + g.done) };
+  check('economy runs: goods sold and coins earned after advancing 46s', s.soldTotal >= 5 && s.coins > before.coins, `sold=${s.soldTotal} coins ${before.coins}->${s.coins}`);
+  check('goal Sell goods to the town completes', s.goals.find((g) => g.id === 'first_sale').done === true);
+  check('production chain stocks bread and cake', s.resources.bread > 0 && s.resources.cake >= 1, `bread=${s.resources.bread} cake=${s.resources.cake} flour=${s.resources.flour} eggs=${s.resources.eggs} wheat=${s.resources.wheat}`);
+  goalToasts = (await toasts()).filter((t) => t.cls.includes('tone-goal'));
+  check('goal toast for first sale was raised', goalToasts.some((t) => t.text.includes('Sell goods to the town')), goalToasts.map((t) => t.text).join(' | '));
+  check('objectives panel shows 4 completed requests', (await ev(() => document.getElementById('objectives-count').textContent)) === '4 / 7', await ev(() => document.getElementById('objectives-count').textContent));
+
+  // ============================================================ 8. bakery inspector + recipe modes
+  const selBak = await selectByClick(bakery.id, [1.2, 1.8, 0.6, 2.2]);
+  check('clicking the bakery opens its inspector', !!selBak, selBak ? 'y=' + selBak.y : 'no click selected the bakery');
+  insp = await readInspector();
+  check('bakery inspector has recipe controls Auto/Bread/Cake', insp.title === 'Bakery' && insp.segButtons.join(',') === 'auto*,bread,cake' && insp.text.includes('Bread: 2 flour'), JSON.stringify(insp.segButtons));
+  await adv(6);
+  await page.locator("#inspector [data-action='recipe'][data-mode='cake']").click();
+  await sleep(170);
+  await adv(0.4);
+  s = await snap();
+  let bak = s.buildings.find((b) => b.id === bakery.id);
+  if (bak.recipe !== 'cake') {
+    await adv(8);
+    await adv(0.1);
+    s = await snap();
+    bak = s.buildings.find((b) => b.id === bakery.id);
+  }
+  insp = await readInspector();
+  check('selecting Cake mode sets bakeryMode=cake and bakes a cake', bak.bakeryMode === 'cake' && bak.recipe === 'cake' && bak.status === 'Baking cake' && insp.segButtons.includes('cake*'), `mode=${bak.bakeryMode} recipe=${bak.recipe} status=${bak.status} seg=${JSON.stringify(insp.segButtons)}`);
+  const cakeCycles = bak.cycles;
+  const cakeProduced = bak.totalProduced;
+  await adv(7);
+  s = await snap();
+  bak = s.buildings.find((b) => b.id === bakery.id);
+  check('cake batch finishes in cake mode', bak.cycles > cakeCycles && bak.totalProduced > cakeProduced, `cycles ${cakeCycles}->${bak.cycles} produced ${cakeProduced}->${bak.totalProduced}`);
+  await shot('desktop-05-bakery-inspector.png');
+
+  await page.locator("#inspector [data-action='recipe'][data-mode='bread']").click();
+  await sleep(170);
+  await adv(0.4);
+  s = await snap();
+  bak = s.buildings.find((b) => b.id === bakery.id);
+  if (bak.recipe !== 'bread') {
+    await adv(8);
+    await adv(0.1);
+    s = await snap();
+    bak = s.buildings.find((b) => b.id === bakery.id);
+  }
+  check('Bread mode bakes bread', bak.bakeryMode === 'bread' && bak.recipe === 'bread', `mode=${bak.bakeryMode} recipe=${bak.recipe} status=${bak.status}`);
+  await page.locator("#inspector [data-action='recipe'][data-mode='auto']").click();
+  await sleep(170);
+  s = await snap();
+  bak = s.buildings.find((b) => b.id === bakery.id);
+  insp = await readInspector();
+  check('Auto mode can be re-selected', bak.bakeryMode === 'auto' && insp.segButtons.includes('auto*'), JSON.stringify(insp.segButtons));
+  await page.keyboard.press('Escape');
+  await sleep(240);
+  check('Escape deselects the building and closes the inspector', (await readInspector()).hidden === true && (await ev(() => window.__ember.probes().selected)) === null);
+
+  // ============================================================ 9a. well inspector (coverage only)
+  s = await snap();
+  const well1 = s.buildings.find((b) => b.type === 'well').id;
+  const selWell = await selectByClick(well1, [0.7, 1.2, 1.6, 0.4]);
+  check('clicking the starter well opens its inspector', !!selWell, selWell ? 'y=' + selWell.y : 'no click selected the well');
+  insp = await readInspector();
+  p = await probes();
+  check('well inspector explains coverage-only water and lists supplied buildings', insp.title === 'Water Well' && insp.text.includes('Coverage only') && insp.text.includes('Supplied within 6 tiles') && insp.text.includes('Wheat Field') && insp.text.includes('House'), insp.text.slice(0, 280));
+  check('well selection shows coverage radius overlay', p.coverageVisible === true, 'coverageVisible=' + p.coverageVisible);
+  await shot('desktop-06-well-inspector.png');
+  await page.keyboard.press('Escape');
+  await sleep(240);
+  p = await probes();
+  check('deselecting the well hides the coverage overlay', p.coverageVisible === false && p.selected === null);
+
+  // ============================================================ 9b. town hall protection
+  const selTH = await selectByClick(thStarter, [1.6, 2.4, 1.0, 2.8, 0.6]);
+  check('clicking the Town Hall opens its inspector', !!selTH, selTH ? 'y=' + selTH.y : 'no click selected the Town Hall');
+  insp = await readInspector();
+  check('Town Hall is a protected landmark with demolish disabled', insp.title === 'Town Hall' && insp.demolishDisabled === true && insp.demolishText.includes('Protected landmark') && !insp.actions.some((a) => a.startsWith('demolish')), insp.demolishText);
+  await page.keyboard.press('Escape');
+  await sleep(240);
+
+  // ============================================================ 9c. rotation, gatehouse, demolish, walls
+  const gate = await place('gatehouse', 8, 10, 1, { screenshotGhost: 'desktop-07-gatehouse-ghost.png' });
+  check('R rotated the gatehouse placement to a 1x2 footprint', !!gate && gate.rot === 1 && gate.w === 1 && gate.d === 2, gate ? `rot=${gate.rot} ${gate.w}x${gate.d}` : 'not built');
+
+  await page.keyboard.press('x');
+  await sleep(220);
+  check('X activates the demolish tool', (await activeTool()) === 'demolish' && (await ev(() => document.getElementById('tool-hint').hidden)) === false, 'tool=' + (await activeTool()));
+  {
+    const pt = await ev((id) => window.__ember.screenOfBuilding(id, 1.2), gate.id);
+    await page.mouse.move(pt.x, pt.y);
+    await sleep(420);
+    const gD = await ghost();
+    check('demolish ghost targets the hovered gatehouse', !!gD && gD.tool === 'demolish' && gD.gx === 8 && gD.gz === 10 && gD.w === 1 && gD.d === 2, JSON.stringify(gD));
+    await shot('desktop-08-demolish-ghost.png', 150);
+    const beforeD = await snap();
+    await page.mouse.click(pt.x, pt.y, { button: 'left' });
+    await sleep(320);
+    const sAfter = await snap();
+    const removedOk = !sAfter.buildings.some((b) => b.id === gate.id);
+    const tD = await toasts();
+    check('clicking with demolish tool removes gatehouse and refunds 24 coins (40%)', removedOk && sAfter.coins === beforeD.coins + 24 && tD.some((t) => t.text.includes('demolished') && t.text.includes('+24')), `coins ${beforeD.coins}->${sAfter.coins} toasts=${tD.map((t) => t.text).join(' | ')}`);
+  }
+  {
+    const pt = await ev((id) => window.__ember.screenOfBuilding(id, 1.4), thStarter);
+    await page.mouse.move(pt.x, pt.y);
+    await sleep(420);
+    const gT = await ghost();
+    const beforeT = await snap();
+    await page.mouse.click(pt.x, pt.y, { button: 'left' });
+    await sleep(320);
+    const sAfter = await snap();
+    const tT = await toasts();
+    check('demolish tool refuses to remove the Town Hall', !!gT && gT.tool === 'demolish' && gT.gx === 11 && gT.gz === 8 && sAfter.buildings.some((b) => b.type === 'town_hall') && sAfter.coins === beforeT.coins && tT.some((t) => t.text.includes('Town Hall') && t.cls.includes('tone-warn')), `ghost=${JSON.stringify(gT)} toasts=${tT.map((t) => t.text).join(' | ')}`);
+  }
+  await page.mouse.move(1160, 600);
+  await sleep(140);
+  await page.mouse.click(1160, 600, { button: 'right' });
+  await sleep(240);
+  check('right-click cancels the demolish tool', (await activeTool()) === null);
+
+  // drag-paint a road column with the real mouse
+  const roadTool = await pickTool('road');
+  const roadCells = [[8, 10], [8, 11], [8, 12], [8, 13], [8, 14]];
+  const beforeRoad = await snap();
+  const first = await ev(([gx, gz]) => window.__ember.screenOfCell(gx, gz, 0.08), roadCells[0]);
+  await page.mouse.move(first.x, first.y);
+  await sleep(180);
+  await page.mouse.down();
+  await sleep(130);
+  for (let i = 1; i < roadCells.length; i++) {
+    const pt = await ev(([gx, gz]) => window.__ember.screenOfCell(gx, gz, 0.08), roadCells[i]);
+    await page.mouse.move(pt.x, pt.y, { steps: 2 });
+    await sleep(170);
+  }
+  await page.mouse.up();
+  await sleep(280);
+  s = await snap();
+  const newRoads = roadCells.filter(([gx, gz]) => s.buildings.some((b) => b.type === 'road' && b.gx === gx && b.gz === gz));
+  check('dragging with the Road tool paints a column of 5 connected roads', roadTool === 'road' && newRoads.length === 5 && s.coins === beforeRoad.coins - 20, `placed=${newRoads.length}/5 coins ${beforeRoad.coins}->${s.coins}`);
+  await page.keyboard.press('Escape');
+  await sleep(240);
+  check('Escape cancels the road tool', (await activeTool()) === null);
+
+  // ============================================================ 9d. help modal
+  await page.locator('#btn-help').click();
+  await sleep(260);
+  const helpOpen = await ev(() => ({ hidden: document.getElementById('help-modal').hidden, title: document.querySelector('#help-title')?.textContent ?? '', text: document.getElementById('help-modal').textContent || '' }));
+  check('Help button opens the handbook modal with controls, chains, townsfolk, school and park', helpOpen.hidden === false && helpOpen.text.includes('Controls') && helpOpen.text.includes('Production chains') && helpOpen.text.includes('coverage only') && helpOpen.text.includes('connector path') && helpOpen.text.includes('Townsfolk, school & park') && helpOpen.text.includes('2 seats each'), helpOpen.title);
+  await shot('desktop-09-help.png');
+  await page.keyboard.press('Escape');
+  await sleep(240);
+  check('Escape closes the help modal', await ev(() => document.getElementById('help-modal').hidden === true));
+
+  // ============================================================ 10. showcase town with all 21 building types
+  // collapse the requests panel first so the left side of the map is clear for placement clicks
+  await page.locator('#objectives-head').click();
+  await sleep(300);
+  await earned(520, 'showcase start');
+
+  const placeRoadCells = async (cells) => {
+    const t = await pickTool('road');
+    if (t !== 'road') { check('road tool selected for showcase roads', false, 'tool=' + t); return; }
+    for (const [gx, gz] of cells) {
+      const sNow = await snap();
+      if (sNow.coins < 4) await earned(sNow.coins + 8, 'road');
+      const pt = await moveToFootprint(gx, gz, 1, 1);
+      await page.mouse.click(pt.x, pt.y, { button: 'left' });
+      await sleep(170);
+    }
+    const sEnd = await snap();
+    const missing = cells.filter(([gx, gz]) => !sEnd.buildings.some((b) => b.type === 'road' && b.gx === gx && b.gz === gz));
+    check(`showcase roads placed (${cells.length} cells)`, missing.length === 0, missing.length ? 'missing ' + JSON.stringify(missing) : 'all present');
+  };
+  const roadPlan = [];
+  for (let z = 8; z <= 16; z++) roadPlan.push([4, z]);
+  roadPlan.push([8, 8], [8, 9], [5, 11], [6, 11], [7, 11], [9, 14], [10, 14], [11, 14], [16, 15], [17, 15], [18, 15], [19, 15], [20, 15], [21, 15], [22, 15], [4, 17], [4, 18]);
+  await placeRoadCells(roadPlan);
+  await page.keyboard.press('Escape');
+  await sleep(200);
+
+  await earned(60, 'second well');
+  const well2 = await place('well', 5, 13);
+  await earned(150, 'sheep farm');
+  const sheep = await place('sheep_farm', 1, 8);
+  await earned(170, 'cattle farm');
+  const cattle = await place('cattle_farm', 5, 8);
+  await earned(150, 'pig farm');
+  const pig = await place('pig_farm', 1, 12);
+  await earned(170, 'slaughterhouse');
+  const slaughter = await place('slaughterhouse', 17, 16);
+  await earned(130, 'meat market');
+  const meatMkt = await place('meat_market', 19, 16);
+  await earned(200, 'community market');
+  const comm = await place('community_market', 20, 13);
+  await earned(60, 'street vendor');
+  const vendor = await place('street_vendor', 15, 14);
+  await earned(100, 'storage');
+  const storage = await place('storage', 17, 13);
+  await earned(90, 'house 3');
+  const house3 = await place('house', 2, 15);
+  await earned(90, 'house 4');
+  const house4 = await place('house', 9, 10);
+  await earned(60, 'barley field');
+  const barley = await place('barley_field', 8, 17, 1);
+  await earned(60, 'third well');
+  // pan the camera to the eastern quarter so the ghost lands in clear view (home view puts it behind the dock)
+  await panCamera(8.2, 3.2);
+  const well3 = await place('well', 23, 15);
+  await earned(130, 'school');
+  const schoolBld = await place('school', 21, 16);
+  await page.locator('#camera-controls [data-cam="home"]').click();
+  await sleep(1500);
+  await earned(100, 'park');
+  const parkBld = await place('park', 1, 17);
+  await earned(70, 'gatehouse');
+  const gate2 = await place('gatehouse', 12, 19);
+  const wallCells = [[11, 19], [14, 19], [15, 19], [16, 19]];
+  {
+    await earned(45, 'walls');
+    const t = await pickTool('wall');
+    let validCount = 0;
+    for (const [gx, gz] of wallCells) {
+      const pt = await moveToFootprint(gx, gz, 1, 1);
+      const gW = await ghost();
+      if (gW && gW.valid) validCount += 1;
+      await page.mouse.click(pt.x, pt.y, { button: 'left' });
+      await sleep(220);
+    }
+    s = await snap();
+    check('showcase stone walls placed around the gatehouse', t === 'wall' && validCount === wallCells.length && wallCells.every(([gx, gz]) => s.buildings.some((b) => b.type === 'wall' && b.gx === gx && b.gz === gz)), `valid ghosts=${validCount}/${wallCells.length}`);
+    await page.keyboard.press('Escape');
+    await sleep(200);
+  }
+  s = await snap();
+  check('showcase has all 21 building types', ALL_TYPES.length === 21 && ALL_TYPES.every((t) => s.buildings.some((b) => b.type === t)), 'missing=' + ALL_TYPES.filter((t) => !s.buildings.some((b) => b.type === t)).join(','));
+  const conn = [sheep, cattle, pig, slaughter, meatMkt, comm, vendor, storage, house3, house4, barley, gate2, well2, well3, schoolBld, parkBld].map((b) => { const live = s.buildings.find((x) => x.id === b.id); return { type: b.type, id: b.id, roadOk: live ? live.roadOk : null, waterOk: live ? live.waterOk : null, status: live ? live.status : 'missing' }; });
+  check('showcase additions are road/water connected', conn.every((c) => c.roadOk === true && c.waterOk === true), JSON.stringify(conn.filter((c) => !(c.roadOk && c.waterOk))));
+  const countsByType = {};
+  for (const b of s.buildings) countsByType[b.type] = (countsByType[b.type] || 0) + 1;
+  report.showcase = { buildingCount: s.buildings.length, countsByType, coins: s.coins, pop: s.pop, jobs: s.jobs, goals: s.goals.map((g) => g.id + ':' + g.done) };
+  console.log('INFO  showcase town: ' + JSON.stringify(report.showcase));
+  check('objectives panel shows All done once school and park stand', (await ev(() => document.getElementById('objectives-count').textContent)) === 'All done! 🎉', await ev(() => document.getElementById('objectives-count').textContent));
+
+  // click-to-connect: a house built off-road has no connector; painting a road up to it links it
+  await earned(95, 'connector test house');
+  await panCamera(8.5, 6.0);
+  await page.keyboard.press('Escape');
+  await sleep(160);
+  const linkHouse = await place('house', 22, 20);
+  await page.keyboard.press('Escape');
+  await sleep(200);
+  await adv(0.2);
+  s = await snap();
+  let lh = s.buildings.find((b) => b.id === linkHouse.id);
+  const prBefore = await probes();
+  check('a house built away from roads starts with no connector link', !!lh && lh.roadLink === null && lh.roadOk === false, `link=${JSON.stringify(lh && lh.roadLink)} roadOk=${lh && lh.roadOk}`);
+  await placeRoadCells([[24, 20]]);
+  await page.keyboard.press('Escape');
+  await sleep(200);
+  await adv(0.2);
+  s = await snap();
+  lh = s.buildings.find((b) => b.id === linkHouse.id);
+  const prAfter = await probes();
+  check('painting a road up to an existing house connects it with a connector path', !!lh && lh.roadLink !== null && lh.roadLink.x === 24 && lh.roadLink.z === 20 && lh.roadOk === true && prAfter.connectors.count === prBefore.connectors.count + 1, `link=${JSON.stringify(lh && lh.roadLink)} connectors ${prBefore.connectors.count}->${prAfter.connectors.count}`);
+  await page.locator('#camera-controls [data-cam="home"]').click();
+  await sleep(1500);
+
+  await earned(45, 'yard for house 2');
+  let yardOk = await addYard(house2, 'pig_stall', [1.0, 1.6, 0.6, 2.0]);
+  await page.keyboard.press('Escape');
+  await sleep(180);
+  await earned(30, 'yard for house 3');
+  yardOk = (await addYard(house3.id, 'garden', [1.0, 1.5, 0.6, 2.0, 0.4])) && yardOk;
+  await page.keyboard.press('Escape');
+  await sleep(180);
+  await earned(40, 'yard for house 4');
+  yardOk = (await addYard(house4.id, 'coop', [1.0, 1.5, 0.6, 2.0])) && yardOk;
+  await page.keyboard.press('Escape');
+  await sleep(180);
+  s = await snap();
+  const yardState = (id) => s.buildings.find((b) => b.id === id)?.addon;
+  check('showcase houses show all three yard types (coop, garden, pig stall)', yardOk && yardState(house1) === 'coop' && yardState(house2) === 'pig_stall' && yardState(house3.id) === 'garden' && yardState(house4.id) === 'coop', `h1=${yardState(house1)} h2=${yardState(house2)} h3=${yardState(house3.id)} h4=${yardState(house4.id)}`);
+
+  // resume at 1x and capture the full town
+  await page.locator('.speed-btn[data-speed="1"]').click();
+  await sleep(600);
+  s = await snap();
+  check('game resumes at 1x for the showcase', s.paused === false && s.speed === 1, `paused=${s.paused} speed=${s.speed}`);
+  await page.locator('#camera-controls [data-cam="home"]').click();
+  await sleep(1500);
+  await shot('desktop-10-showcase.png', 500);
+  for (let i = 0; i < 3; i++) {
+    await page.locator('#camera-controls [data-cam="rotl"]').click();
+    await sleep(150);
+  }
+  await sleep(1600);
+  await shot('desktop-11-showcase-rotated.png', 500);
+  await page.locator('#camera-controls [data-cam="home"]').click();
+  await sleep(1300);
+
+  // ============================================================ 11. animation probe matrix (every building type)
+  s = await snap();
+  const idByType = {};
+  for (const b of s.buildings) if (!idByType[b.type]) idByType[b.type] = b.id;
+  const expectVary = {
+    wall: ['flameY'],
+    gatehouse: ['portcullisY'],
+    town_hall: ['bellAngle', 'handAngle', 'flagVertZ'],
+    well: ['bucketY'],
+    wheat_field: ['growth', 'rowTilt', 'rowScaleY', 'scareAngle'],
+    barley_field: ['growth', 'rowTilt', 'rowScaleY', 'scareAngle'],
+    mill: ['rotorAngle'],
+    bakery: ['pinX', 'ovenGlow', 'bakerArm', 'flagZ'],
+    storage: ['hoistY', 'flagZ'],
+    sheep_farm: ['sheepX', 'vaneAngle', 'troughWaterY'],
+    cattle_farm: ['cowX', 'vaneAngle', 'waterY'],
+    pig_farm: ['pigX', 'pinwheelAngle'],
+    slaughterhouse: ['cleaverAngle', 'cutAngle'],
+    general_store: ['flagZ', 'signAngle', 'goodsY', 'merchantArm', 'shopperX'],
+    meat_market: ['flagZ', 'cutAngle', 'flameY', 'vendorArm', 'shopperX'],
+    street_vendor: ['goodsY', 'vendorArm', 'cartY', 'buntingAngle'],
+    community_market: ['flagZ', 'buntingAngle', 'vendorArm', 'goodsY', 'shopperX'],
+    house: ['chickenX', 'smokeVisible'],
+    school: ['bellAngle', 'flagZ', 'signAngle', 'windowGlow', 'pupilX', 'pupilY'],
+    park: ['duckX', 'duckZ', 'pondRipple', 'buntingAngle', 'lampGlow', 'treeSway'],
+  };
+  const samples = {};
+  const take = async () => {
+    const pr = await probes();
+    for (const [type, keys] of Object.entries(expectVary)) {
+      const id = idByType[type];
+      if (!id || !pr.views[id]) continue;
+      if (!samples[type]) samples[type] = {};
+      for (const k of keys) {
+        if (!samples[type][k]) samples[type][k] = [];
+        samples[type][k].push(pr.views[id][k]);
+      }
+    }
+    return pr;
+  };
+  await take();
+  await adv(0.75);
+  await take();
+  await adv(1.05);
+  await take();
+  await adv(0.85);
+  const prEnd = await take();
+  const animSummary = {};
+  const animFails = [];
+  for (const [type, keys] of Object.entries(expectVary)) {
+    animSummary[type] = {};
+    for (const k of keys) {
+      const vals = (samples[type] && samples[type][k]) || [];
+      let ok = false;
+      let info = '';
+      if (k === 'smokeVisible') {
+        ok = vals.some((v) => v === true);
+        info = vals.join(',');
+      } else {
+        const nums = vals.filter((v) => typeof v === 'number');
+        ok = varies(nums) && (k === 'ovenGlow' ? Math.max(...nums) > 1.2 : true);
+        info = nums.length ? `${round(Math.min(...nums))}..${round(Math.max(...nums))}` : 'no numeric samples';
+      }
+      animSummary[type][k] = { ok, info };
+      if (!ok) animFails.push(type + '.' + k + '(' + info + ')');
+    }
+  }
+  report.animation = animSummary;
+  check('animation probes change for every animated building type', animFails.length === 0, animFails.length ? 'failing: ' + animFails.join(', ') : `${Object.keys(animSummary).length} types x ${Object.values(animSummary).reduce((n, ks) => n + Object.keys(ks).length, 0)} probes`);
+  const millEnd = prEnd.views[idByType.mill];
+  check('mill rotor keeps spinning while active', !!millEnd && typeof millEnd.rotorSpeed === 'number' && millEnd.rotorSpeed > 1.8, 'rotorSpeed=' + round(millEnd ? millEnd.rotorSpeed : NaN));
+  check('house with coop shows smoke and active chicken', prEnd.views[house1].smokeVisible === true && typeof prEnd.views[house1].chickenX === 'number', JSON.stringify({ smoke: prEnd.views[house1].smokeVisible }));
+  await adv(8);
+  const prSmoke = await probes();
+  const smokeChecks = [['bakery', idByType.bakery], ['slaughterhouse', idByType.slaughterhouse], ['meat_market', idByType.meat_market]].map(([type, id]) => ({ type, visible: prSmoke.views[id] ? prSmoke.views[id].smokeVisible : undefined }));
+  check('chimney / brazier smoke is active for bakery, slaughterhouse and meat market', smokeChecks.every((c) => c.visible === true), JSON.stringify(smokeChecks));
+  check('traffic walkers are visible in the showcase town', prSmoke.traffic.visible >= 4, JSON.stringify(prSmoke.traffic));
+
+  // ============================================================ 12. villagers, school, park and close-up screenshots
+  {
+    s = await snap();
+    const schoolLive = s.buildings.find((b) => b.type === 'school');
+    const parkLive = s.buildings.find((b) => b.type === 'park');
+    if (!schoolLive || !parkLive) {
+      check('showcase has both a school and a park for villagers', false, 'missing ' + (!schoolLive ? 'school ' : '') + (!parkLive ? 'park' : ''));
+    } else {
+    const kids = s.villagers.filter((v) => v.age === 'child');
+    const adults = s.villagers.filter((v) => v.age === 'adult');
+    const working = adults.filter((v) => !!v.placeId);
+    const enrolled = kids.filter((v) => v.placeId === schoolLive.id).length;
+    check('villagers: adults hold jobs and children fill the school seats', adults.length >= 4 && working.length >= 1 && kids.length >= 1 && enrolled === schoolLive.pupils && enrolled === Math.min(6, kids.length), `adults=${adults.length} working=${working.length} children=${kids.length} enrolled=${enrolled} pupils=${schoolLive.pupils}`);
+    check('school teaches pupils (max 6 seats) and park lists 2 benches (4 seats) around the pond', schoolLive.pupils >= 1 && schoolLive.pupils <= 6 && s.pupils === schoolLive.pupils && schoolLive.status.includes('Teaching') && parkLive.status.includes('2 benches (4 seats)'), `pupils=${schoolLive.pupils} status="${schoolLive.status}" park="${parkLive.status}"`);
+    const parkProbe = prSmoke.views[parkLive.id];
+    const schoolProbe = prSmoke.views[schoolLive.id];
+    check('park model has 2 benches x 2 seats (4 seats) and a duck pond', parkProbe.benchCount === 2 && parkProbe.seatCount === 4 && typeof parkProbe.duckX === 'number' && typeof parkProbe.pondRipple === 'number', JSON.stringify(parkProbe));
+    check('school model probes are present (bell, pupils, flag)', !!schoolProbe && typeof schoolProbe.bellAngle === 'number' && typeof schoolProbe.pupilX === 'number', JSON.stringify(schoolProbe));
+    check('dirt connector paths are drawn for road-side buildings', prSmoke.connectors.count >= 15, 'connectors=' + prSmoke.connectors.count);
+    const linked = s.buildings.filter((b) => b.type !== 'road' && b.roadLink);
+    check('every road-linked building has a matching connector path', linked.length === prSmoke.connectors.count && linked.every((b) => s.buildings.some((r) => r.type === 'road' && r.gx === b.roadLink.x && r.gz === b.roadLink.z)), `linked=${linked.length} connectors=${prSmoke.connectors.count}`);
+
+    // focus the camera on the park to watch villagers walk there, sit and play
+    await ev((id) => {
+      const b = window.__ember.engine.getBuilding(id);
+      const c = window.__ember.cam;
+      c.tx = b.gx + b.w / 2 - 14; c.tz = b.gz + b.d / 2 - 14; c.dist = 14.5; c.pitch = 0.78; c.yaw = 0.68;
+    }, parkLive.id);
+    await sleep(1300);
+
+    const peak = { walking: 0, seated: 0, playing: 0, inside: 0, atPark: 0, atSchool: 0, atWork: 0, atHome: 0, seatsTaken: 0, visible: 0 };
+    const seenVis = new Set();
+    let movedSteps = 0;
+    let prevSample = null;
+    let parkShot = false;
+    let schoolShot = false;
+    for (let i = 0; i < 26; i++) {
+      await adv(3.1);
+      const pr = await probes();
+      const l = pr.life;
+      for (const k of Object.keys(peak)) peak[k] = Math.max(peak[k], l[k]);
+      if (l.sampleId) seenVis.add(l.sampleId);
+      if (prevSample && prevSample.id === l.sampleId && Math.abs(l.sampleX - prevSample.x) + Math.abs(l.sampleZ - prevSample.z) > 0.03) movedSteps++;
+      prevSample = { id: l.sampleId, x: l.sampleX, z: l.sampleZ };
+      if (!parkShot && l.seated >= 1 && l.atPark >= 2) {
+        parkShot = true;
+        await shot('desktop-13-park-villagers.png', 350);
+      }
+      if (!schoolShot && i === 9) {
+        schoolShot = true;
+        await ev((id) => {
+          const b = window.__ember.engine.getBuilding(id);
+          const c = window.__ember.cam;
+          c.tx = b.gx + b.w / 2 - 14; c.tz = b.gz + b.d / 2 - 14; c.dist = 13; c.pitch = 0.8; c.yaw = 0.95;
+        }, schoolLive.id);
+        await sleep(1100);
+        await shot('desktop-14-school.png', 350);
+        await ev((id) => {
+          const b = window.__ember.engine.getBuilding(id);
+          const c = window.__ember.cam;
+          c.tx = b.gx + b.w / 2 - 14; c.tz = b.gz + b.d / 2 - 14; c.dist = 14.5; c.pitch = 0.78; c.yaw = 0.68;
+        }, parkLive.id);
+        await sleep(900);
+      }
+    }
+    report.life = { ...peak, movedSteps, distinctVisible: seenVis.size };
+    console.log('INFO  villager life: ' + JSON.stringify(report.life));
+    check('villagers walk the connector paths and roads', peak.walking >= 1 && movedSteps >= 2 && seenVis.size >= 1, `walking=${peak.walking} moved=${movedSteps} distinct=${seenVis.size}`);
+    check('adults go to work', peak.atWork >= 1 && peak.inside >= 1, `atWork=${peak.atWork} inside=${peak.inside} atHome=${peak.atHome}`);
+    check('children attend school', peak.atSchool >= 1, `atSchool=${peak.atSchool}`);
+    check('villagers sit on the park benches and gather around the pond', peak.atPark >= 1 && peak.seated >= 1 && peak.seatsTaken >= 1 && peak.seatsTaken <= 4, `atPark=${peak.atPark} seated=${peak.seated} seatsTaken=${peak.seatsTaken}`);
+    if (!parkShot) await shot('desktop-13-park-villagers.png', 300);
+    }
+    await page.locator('#camera-controls [data-cam="home"]').click();
+    await sleep(1300);
+  }
+
+  // final desktop screenshots: inspector on the busiest market + top bar state
+  const selComm = await selectByClick(idByType.community_market, [1.2, 1.8, 0.6, 2.0]);
+  if (selComm) {
+    await sleep(300);
+    await shot('desktop-12-market-inspector.png', 250);
+    await page.keyboard.press('Escape');
+    await sleep(200);
+  } else {
+    check('community market selectable for inspector screenshot', false, 'click did not select community market');
+  }
+
+  check('no browser console errors during desktop playtest', report.consoleErrors.length === 0, report.consoleErrors.slice(0, 3).join(' | '));
+  check('no uncaught page errors during desktop playtest', report.pageErrors.length === 0, report.pageErrors.slice(0, 2).join(' | '));
+  await ctx.close();
+}
+
+async function runMobile() {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  const page = await ctx.newPage();
+  const mErrors = [];
+  page.on('pageerror', (e) => { mErrors.push(e.message); report.pageErrors.push('[mobile] ' + (e.stack || e.message)); });
+  page.on('console', (m) => { if (m.type() === 'error') { mErrors.push(m.text()); report.consoleErrors.push('[mobile] ' + m.text()); } });
+  const ev = (fn, arg) => page.evaluate(fn, arg);
+  const mShot = async (name, wait = 300) => {
+    await sleep(wait);
+    await page.screenshot({ path: path.join(artifacts, name) });
+    report.screenshots.push(name);
+    console.log('SHOT  ' + name);
+  };
+  await page.goto(srv.url, { waitUntil: 'load', timeout: 60000 });
+  await page.waitForFunction(() => window.__ember && window.__ember.ready === true, null, { timeout: 120000 });
+  await page.waitForFunction(() => !document.getElementById('boot'), null, { timeout: 30000 });
+  await sleep(1000);
+  const metrics = await ev(() => {
+    const r = (id) => { const el = document.getElementById(id); const b = el.getBoundingClientRect(); return { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height), display: getComputedStyle(el).display }; };
+    return { innerW: window.innerWidth, innerH: window.innerHeight, scrollW: document.documentElement.scrollWidth, dpr: window.devicePixelRatio, topbar: r('topbar'), ledger: r('ledger'), objectives: r('objectives'), dock: r('dock'), cam: r('camera-controls'), hint: r('tool-hint') };
+  });
+  report.mobile.metrics = metrics;
+  check('mobile: no horizontal page overflow', metrics.scrollW <= metrics.innerW + 1, `scrollW=${metrics.scrollW} innerW=${metrics.innerW}`);
+  check('mobile: top bar fits and wraps cleanly', metrics.topbar.x >= 0 && metrics.topbar.w === metrics.innerW && metrics.topbar.h <= 130, JSON.stringify(metrics.topbar));
+  check('mobile: dock and camera controls sit within viewport', metrics.dock.x >= 0 && metrics.dock.x + metrics.dock.w <= metrics.innerW && metrics.cam.x >= 0 && metrics.cam.x + metrics.cam.w <= metrics.innerW && metrics.cam.y >= 0, JSON.stringify({ dock: metrics.dock, cam: metrics.cam }));
+  check('mobile: camera controls sit above the dock without overlapping', metrics.cam.y + metrics.cam.h <= metrics.dock.y + 1, `camBottom=${metrics.cam.y + metrics.cam.h} dockTop=${metrics.dock.y}`);
+  await mShot('mobile-01-initial.png', 400);
+
+  await page.locator(".speed-btn[data-speed='0']").tap();
+  await sleep(320);
+  const pausedM = await ev(() => window.__ember.snapshot().paused);
+  check('mobile: pause button pauses the game', pausedM === true, 'paused=' + pausedM);
+
+  const sM = await ev(() => JSON.parse(JSON.stringify(window.__ember.snapshot())));
+  const houseId = sM.buildings.find((b) => b.type === 'house').id;
+  let tapped = null;
+  for (const y of [1.0, 1.6, 0.6, 2.0, 0.4, 2.4]) {
+    const pt = await ev(([id, yy]) => window.__ember.screenOfBuilding(id, yy), [houseId, y]);
+    if (!pt || pt.x < 4 || pt.y < 4 || pt.x > metrics.innerW - 4 || pt.y > metrics.innerH - 4) continue;
+    const cover = await ev(([x, yy]) => { const el = document.elementFromPoint(x, yy); return el ? (el.id || el.tagName) : 'none'; }, [pt.x, pt.y]);
+    if (cover !== 'scene') { console.log('INFO  mobile tap target at y=' + y + ' blocked by ' + cover + ' pt=' + JSON.stringify(pt)); continue; }
+    await page.touchscreen.tap(pt.x, pt.y);
+    await sleep(380);
+    const sel = await ev(() => window.__ember.probes().selected);
+    if (sel === houseId) { tapped = { y, pt }; break; }
+  }
+  check('mobile: tapping a house selects it', !!tapped, tapped ? `tap y=${tapped.y} at ${JSON.stringify(tapped.pt)}` : 'no tap selected the house');
+  if (tapped) {
+    const sheet = await ev(() => {
+      const el = document.getElementById('inspector');
+      const b = el.getBoundingClientRect();
+      return { hidden: el.hidden, rect: { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) }, dockDisplay: getComputedStyle(document.getElementById('dock')).display, bodyClass: document.body.className, cards: el.querySelectorAll('.addon-card').length };
+    });
+    report.mobile.sheet = sheet;
+    check('mobile: inspector opens as a bottom sheet with 3 yard choices and hides the dock', !sheet.hidden && sheet.cards === 3 && sheet.dockDisplay === 'none' && sheet.bodyClass.includes('inspecting') && sheet.rect.x >= 0 && sheet.rect.x + sheet.rect.w <= metrics.innerW && sheet.rect.y >= 0 && sheet.rect.y + sheet.rect.h <= metrics.innerH + 1, JSON.stringify(sheet));
+    await mShot('mobile-02-inspector.png', 400);
+    await page.locator("#inspector [data-action='addon'][data-addon='coop']").tap({ timeout: 5000 }).catch((e) => console.log('INFO  coop tap failed: ' + e.message.split('\n')[0]));
+    await sleep(320);
+    const sM2 = await ev(() => JSON.parse(JSON.stringify(window.__ember.snapshot())));
+    const hM = sM2.buildings.find((b) => b.id === houseId);
+    check('mobile: tapping Chicken Coop adds the yard for 30 coins', hM.addon === 'coop' && sM2.coins === sM.coins - 30, `addon=${hM.addon} coins ${sM.coins}->${sM2.coins}`);
+    await page.locator('#inspector .insp-close').tap({ timeout: 5000 }).catch((e) => console.log('INFO  close tap failed: ' + e.message.split('\n')[0]));
+    await sleep(340);
+    const closed = await ev(() => ({ hidden: document.getElementById('inspector').hidden, dockDisplay: getComputedStyle(document.getElementById('dock')).display, bodyClass: document.body.className }));
+    check('mobile: closing the sheet restores the dock', closed.hidden === true && closed.dockDisplay !== 'none' && !closed.bodyClass.includes('inspecting'), JSON.stringify(closed));
+  } else {
+    check('mobile: inspector opens as a bottom sheet with 3 yard choices and hides the dock', false, 'house was not selected');
+    check('mobile: tapping Chicken Coop adds the yard for 30 coins', false, 'house was not selected');
+    check('mobile: closing the sheet restores the dock', false, 'house was not selected');
+  }
+
+  // place a Water Well with real touches
+  await page.locator("#dock-tabs [data-cat='farming']").tap();
+  await sleep(200);
+  await page.locator("#dock-cards [data-type='well']").tap();
+  await sleep(220);
+  const toolM = await ev(() => window.__ember.tool());
+  let placedM = null;
+  for (const [gx, gz] of [[16, 16], [17, 16], [16, 17], [17, 17], [18, 16], [18, 17], [15, 17], [19, 16], [20, 20], [22, 22]]) {
+    const info = await ev(([x, z]) => {
+      const occupied = !!window.__ember.engine.getBuildingAt(x, z);
+      const pt = window.__ember.screenOfCell(x, z, 0.1);
+      const el = document.elementFromPoint(pt.x, pt.y);
+      return { occupied, pt, cover: el ? (el.id || el.tagName) : 'none', w: window.innerWidth, h: window.innerHeight };
+    }, [gx, gz]);
+    if (info.occupied || info.cover !== 'scene' || info.pt.x < 8 || info.pt.y < 8 || info.pt.x > info.w - 8 || info.pt.y > info.h - 8) continue;
+    const beforeM = await ev(() => JSON.parse(JSON.stringify(window.__ember.snapshot())));
+    await page.touchscreen.tap(info.pt.x, info.pt.y);
+    await sleep(360);
+    const afterM = await ev(() => JSON.parse(JSON.stringify(window.__ember.snapshot())));
+    const fresh = afterM.buildings.find((b) => b.type === 'well' && b.gx === gx && b.gz === gz);
+    if (fresh) { placedM = { gx, gz, coinsBefore: beforeM.coins, coinsAfter: afterM.coins, id: fresh.id }; break; }
+    console.log('INFO  mobile tap at cell ' + gx + ',' + gz + ' did not place a well (cover=' + info.cover + ')');
+  }
+  check('mobile: tapping the map with Water Well tool places it and charges 40 coins', !!placedM && placedM.coinsBefore - placedM.coinsAfter === 40, placedM ? JSON.stringify(placedM) : `tool=${toolM}, no visible free cell worked`);
+  await ev(() => { window.__ember.advance(0.25); });
+  await mShot('mobile-03-placed.png', 500);
+  check('mobile: no console or page errors', mErrors.length === 0, mErrors.slice(0, 3).join(' | '));
+  await ctx.close();
+}
+
+try {
+  await runDesktop();
+} catch (err) {
+  console.error('DESKTOP PLAYTEST ERROR', err && err.stack ? err.stack : err);
+  report.fatalDesktop = String(err && err.stack ? err.stack : err);
+  failCount += 1;
+}
+try {
+  await runMobile();
+} catch (err) {
+  console.error('MOBILE PLAYTEST ERROR', err && err.stack ? err.stack : err);
+  report.fatalMobile = String(err && err.stack ? err.stack : err);
+  failCount += 1;
+}
+
+report.passCount = passCount;
+report.failCount = failCount;
+report.finishedAt = new Date().toISOString();
+fs.writeFileSync(path.join(artifacts, 'playtest-report.json'), JSON.stringify(report, null, 2));
+console.log(`RESULT  ${passCount} passed, ${failCount} failed`);
+await browser.close();
+await srv.close();
+process.exit(failCount > 0 ? 1 : 0);

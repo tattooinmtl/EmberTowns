@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="theme-color" content="#1d1410" />
+    <title>EmberTowns — Medieval Town Builder</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232a1c15'/%3E%3Cpath d='M10 44V26l8 6V22l8 6V20l6 5 6-5v8l8-6v10l8-6v18H10z' fill='%23e9b85c'/%3E%3Cpath d='M26 44V32h12v12H26z' fill='%234d3625'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="scene" aria-label="EmberTowns 3D town map"></canvas>
+
+      <header id="topbar">
+        <div class="brand">
+          <div class="brand-crest" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="34" height="34"><path d="M5 36V20l7 5v-8l7 5v-7l6 4 6-4v7l7-5v8l7-5v16H5z" fill="#e9b85c" stroke="#7a5320" stroke-width="1.5" stroke-linejoin="round"/><path d="M19 36V26h10v10H19z" fill="#2a1c15"/><circle cx="24" cy="17" r="2.2" fill="#ffd98a"/></svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">EmberTowns</span>
+            <span class="brand-sub">Medieval Town Builder</span>
+          </div>
+        </div>
+
+        <div class="topstats" id="topstats">
+          <div class="stat" title="Day and time"><span class="stat-ico">🕰️</span><span id="stat-clock" class="stat-val">Day 1 · 07:00</span></div>
+          <div class="stat stat-coins" title="Town treasury"><span class="stat-ico">🪙</span><span id="stat-coins" class="stat-val">600</span></div>
+          <div class="stat" title="Population (adults and children) / housing capacity"><span class="stat-ico">👥</span><span id="stat-pop" class="stat-val">4 / 8</span></div>
+          <div class="stat" title="Villagers available / jobs"><span class="stat-ico">🛠️</span><span id="stat-jobs" class="stat-val">4 / 17</span></div>
+          <div class="stat" title="Water coverage: supplied buildings / buildings that need water"><span class="stat-ico">💧</span><span id="stat-water" class="stat-val">2 / 2</span></div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="speed" role="group" aria-label="Game speed">
+            <button class="speed-btn" data-speed="0" title="Pause (Space)" aria-label="Pause">⏸</button>
+            <button class="speed-btn is-active" data-speed="1" title="Normal speed" aria-label="Normal speed">1×</button>
+            <button class="speed-btn" data-speed="2" title="Double speed" aria-label="Double speed">2×</button>
+            <button class="speed-btn" data-speed="4" title="Quad speed" aria-label="Quad speed">4×</button>
+          </div>
+          <button id="btn-help" class="icon-btn" title="Help (H)" aria-label="Help">?</button>
+        </div>
+      </header>
+
+      <div id="ledger" aria-label="Resource ledger"></div>
+
+      <aside id="objectives" aria-label="Reeve's Requests">
+        <button id="objectives-head" class="objectives-head" aria-expanded="true" title="Collapse or expand requests">
+          <span class="panel-title">📜 Reeve's Requests</span>
+          <span id="objectives-count" class="objectives-count">0 / 7</span>
+          <span class="chev" aria-hidden="true">▾</span>
+        </button>
+        <ol id="objectives-list" class="objectives-list"></ol>
+      </aside>
+
+      <div id="toasts" aria-live="polite"></div>
+      <div id="tool-hint" hidden></div>
+
+      <aside id="inspector" hidden aria-label="Building inspector"></aside>
+
+      <div id="camera-controls" role="group" aria-label="Camera controls">
+        <button data-cam="rotl" title="Rotate view left (Q)" aria-label="Rotate view left">⟲</button>
+        <button data-cam="rotr" title="Rotate view right (E)" aria-label="Rotate view right">⟳</button>
+        <button data-cam="zoomin" title="Zoom in (+)" aria-label="Zoom in">+</button>
+        <button data-cam="zoomout" title="Zoom out (−)" aria-label="Zoom out">−</button>
+        <button data-cam="home" title="Reset view" aria-label="Reset view">⌂</button>
+      </div>
+
+      <footer id="dock" aria-label="Build menu">
+        <div id="dock-tabs" class="dock-tabs" role="tablist"></div>
+        <div id="dock-cards" class="dock-cards"></div>
+      </footer>
+
+      <div id="help-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="help-title">
+        <div class="modal-backdrop" data-close-help></div>
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2 id="help-title">📜 Reeve's Handbook</h2>
+            <button class="insp-close" data-close-help aria-label="Close help">✕</button>
+          </div>
+          <div class="modal-body">
+            <section>
+              <h3>Controls</h3>
+              <ul class="key-list">
+                <li><kbd>Left-drag</kbd> pan the map</li>
+                <li><kbd>Right-drag</kbd> rotate &amp; tilt</li>
+                <li><kbd>Wheel</kbd> or <kbd>+</kbd> <kbd>−</kbd> zoom</li>
+                <li><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> pan · <kbd>Q</kbd><kbd>E</kbd> rotate</li>
+                <li><kbd>R</kbd> rotate placement · <kbd>X</kbd> demolish</li>
+                <li><kbd>Space</kbd> pause · <kbd>Esc</kbd> cancel / close</li>
+              </ul>
+            </section>
+            <section>
+              <h3>Building rules</h3>
+              <ul>
+                <li>Most buildings must touch a packed <b>dirt road</b> edge. Click once or drag to paint roads; you can paint a road right up to an existing building to connect it, or place a house beside an existing road and it connects itself.</li>
+                <li>Every road-side building gets a <b>connector path</b> from its doorway to the road tile it joins — that is how villagers walk to work and school and carts haul goods.</li>
+                <li><b>Wells</b> give water <i>coverage only</i> — no water is stored. Houses, fields, livestock farms and schools must sit within 6 tiles of a well.</li>
+                <li>Hook a new road to the starter road so villagers and carts can travel it.</li>
+                <li>Click any building to inspect it. Demolishing refunds 40% (the Town Hall is protected).</li>
+              </ul>
+            </section>
+            <section>
+              <h3>Production chains</h3>
+              <ul>
+                <li>🌾 <b>Wheat / Barley fields</b> → 🌬️ <b>Mill</b> (2 grain → 2 flour) → 🥖 <b>Bakery</b> (2 flour → 2 bread, or 1 flour + 1 egg → 1 cake).</li>
+                <li>🐑 <b>Sheep</b>, 🐄 <b>Cattle</b>, 🐖 <b>Pig farms</b> → 🔪 <b>Slaughterhouse</b> (1 animal → 2 meat) → 🥩 <b>Meat Market</b> or 🏪 <b>General Store</b>.</li>
+                <li>🏠 <b>Houses</b>: click one and pick a yard — 🐔 <b>Chicken Coop</b> (eggs), 🥕 <b>Vegetable Garden</b>, or 🐖 <b>Pig Stall</b> (pork). One yard per house; yards produce while residents live there.</li>
+                <li>🛒 <b>Street Vendor</b>, 🏪 <b>General Store</b>, 🥩 <b>Meat Market</b> and 🎪 <b>Community Market</b> sell stored food for coins. Prices are higher at specialist markets.</li>
+                <li>🏛️ <b>Town Hall</b> collects taxes every 12s and adds 30 storage; 📦 <b>Storage</b> adds +90 to every resource cap.</li>
+              </ul>
+            </section>
+            <section>
+              <h3>Townsfolk, school &amp; park</h3>
+              <ul>
+                <li>👥 Every house holds adults (who work) and children (who go to school). Idle adults stroll the roads or relax in the park.</li>
+                <li>🏫 <b>School</b> (1 teacher, 6 seats): children from nearby houses walk there each day. Each pupil adds <b>+1 coin</b> to every tax collection and speeds household growth by 15%.</li>
+                <li>🏞️ <b>Park</b>: a duck pond with <b>two benches around the pond, 2 seats each</b> (4 seats). Villagers and children sit on the benches or watch the ducks, and households grow 25% faster.</li>
+              </ul>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <div id="boot">
+        <div class="boot-card">
+          <div class="boot-crest" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="64" height="64"><path d="M5 36V20l7 5v-8l7 5v-7l6 4 6-4v7l7-5v8l7-5v16H5z" fill="#e9b85c" stroke="#7a5320" stroke-width="1.5" stroke-linejoin="round"/><path d="M19 36V26h10v10H19z" fill="#2a1c15"/><circle cx="24" cy="17" r="2.2" fill="#ffd98a"/></svg>
+          </div>
+          <h1>EmberTowns</h1>
+          <p id="boot-text">Raising the town…</p>
+          <div class="boot-bar"><div class="boot-bar-fill"></div></div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
