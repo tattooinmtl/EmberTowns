@@ -12,9 +12,10 @@ import {
 export type { ModelHandle } from './base';
 
 /** Create the procedural low-poly model (with its animation handle) for a building type. */
-export function createBuildingModel(type: BuildingType, seed = 1): ModelHandle {
+export function createBuildingModel(type: BuildingType, seed = 1, variant = -1): ModelHandle {
   switch (type) {
-    case 'road': return createRoad(seed);
+    // roads take their neighbour bitmask as the variant so the tile shape matches its connections
+    case 'road': return createRoad(seed, variant < 0 ? undefined : variant);
     case 'wall': return createWall(seed);
     case 'gatehouse': return createGatehouse(seed);
     case 'well': return createWell(seed);

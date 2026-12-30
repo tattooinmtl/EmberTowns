@@ -9,6 +9,7 @@ import { buildConnectorLayer } from './connectors';
 import { VillagerSystem, type LifeProbe } from './villagers';
 import { createBuildingModel, type ModelHandle } from './models';
 import { addBox, boxGeo } from './prims';
+import { ROAD_N, ROAD_S, roadMask } from './roadShape';
 
 export type Tool = BuildingType | 'demolish';
 
@@ -26,6 +27,8 @@ interface BuildingView {
   type: BuildingType;
   root: THREE.Group;
   model: ModelHandle;
+  /** Shape variant the model was built for (-1 for non-road buildings). */
+  variant: number;
 }
 
 export class GameWorld {
@@ -51,6 +54,7 @@ export class GameWorld {
   private ghostTool: Tool | null = null;
   private ghostRoot: THREE.Group | null = null;
   private ghostModel: ModelHandle | null = null;
+  private ghostVariant = -1;
   private ghostMeshes: THREE.Mesh[] = [];
   private ghostShown = false;
   private readonly ghostMatValid = new THREE.MeshStandardMaterial({ color: '#69dd88', emissive: '#2b8f52', emissiveIntensity: 0.55, transparent: true, opacity: 0.56, depthWrite: false, flatShading: true });
@@ -146,11 +150,20 @@ export class GameWorld {
     if (roads !== this.roadSig) {
       this.roadSig = roads;
       this.traffic.sync(buildings.filter((b) => b.type === 'road').map((b) => ({ x: b.gx, z: b.gz })));
-      // road ruts follow the run direction: turn a tile when it only continues east/west
+      // re-shape every road tile whose neighbour mask changed (straight -> T, T -> cross, ...)
       for (const [id, v] of this.views) {
         if (v.type !== 'road') continue;
         const b = this.buildingMap.get(id);
-        if (b) v.root.rotation.y = this.roadYaw(b);
+        if (!b) continue;
+        const mask = this.roadMaskAt(b.gx, b.gz);
+        if (mask === v.variant) continue;
+        const model = createBuildingModel('road', this.seedFor(b), mask);
+        v.root.remove(v.model.group);
+        v.model.dispose?.();
+        v.root.add(model.group);
+        v.model = model;
+        v.variant = mask;
+        v.root.rotation.y = 0;
       }
     }
 
@@ -172,25 +185,24 @@ export class GameWorld {
     return (Math.abs(Math.imul(b.gx + 3, 73856093) ^ Math.imul(b.gz + 5, 19349663) ^ Math.imul(b.rot + 1, 83492791)) % 99991) + 1;
   }
 
-  private roadYaw(b: Building): number {
-    if (b.type === 'road') {
-      const vertical = this.roadSet.has(b.gx + ',' + (b.gz - 1)) || this.roadSet.has(b.gx + ',' + (b.gz + 1));
-      const horizontal = this.roadSet.has(b.gx - 1 + ',' + b.gz) || this.roadSet.has(b.gx + 1 + ',' + b.gz);
-      if (!vertical && horizontal) return Math.PI / 2;
-    }
-    return (b.rot * Math.PI) / 2;
+  /** Bitmask of road neighbours for a grid cell, from the latest synced road set. */
+  private roadMaskAt(gx: number, gz: number): number {
+    return roadMask(gx, gz, (x, z) => this.roadSet.has(x + ',' + z));
   }
 
   private addView(b: Building): void {
-    const model = createBuildingModel(b.type, this.seedFor(b));
+    const isRoad = b.type === 'road';
+    const variant = isRoad ? this.roadMaskAt(b.gx, b.gz) : -1;
+    const model = createBuildingModel(b.type, this.seedFor(b), variant);
     const root = new THREE.Group();
     const c = centerOfBuilding(b);
     root.position.set(c.x, 0.02, c.z);
-    root.rotation.y = this.roadYaw(b);
+    // road tiles encode their world directions in the model itself, so they stay unrotated
+    root.rotation.y = isRoad ? 0 : (b.rot * Math.PI) / 2;
     root.add(model.group);
     root.userData.buildingId = b.id;
     this.buildingsRoot.add(root);
-    this.views.set(b.id, { id: b.id, type: b.type, root, model });
+    this.views.set(b.id, { id: b.id, type: b.type, root, model, variant });
   }
 
   updateBuildingState(): void {
@@ -207,8 +219,8 @@ export class GameWorld {
       this.refreshCoverage();
       return;
     }
-    const root = new THREE.Group();
     if (tool === 'demolish') {
+      const root = new THREE.Group();
       const box = new THREE.Mesh(boxGeo(1, 1, 1), this.ghostMatInvalid);
       box.position.y = 0.5;
       box.renderOrder = 5;
@@ -218,42 +230,54 @@ export class GameWorld {
       root.visible = false;
       this.ghostLayer.add(root);
     } else {
-      const model = createBuildingModel(tool, 4242 + tool.length * 17);
-      this.ghostModel = model;
-      const hide = (o: THREE.Object3D): void => {
-        if (o.userData.noGhost) {
-          o.visible = false;
-          return;
-        }
-        for (const c of o.children) hide(c);
-      };
-      hide(model.group);
-      const meshes: THREE.Mesh[] = [];
-      model.group.traverse((o) => {
-        const mesh = o as THREE.Mesh;
-        if ((mesh as unknown as { isMesh?: boolean }).isMesh) {
-          mesh.material = this.ghostMatValid;
-          mesh.castShadow = false;
-          mesh.receiveShadow = false;
-          mesh.renderOrder = 5;
-          meshes.push(mesh);
-        }
-      });
-      this.ghostMeshes = meshes;
-      root.add(model.group);
-      root.visible = false;
-      this.ghostRoot = root;
-      this.ghostLayer.add(root);
+      this.buildGhostModel(tool, tool === 'road' ? ROAD_N | ROAD_S : -1);
     }
     this.refreshCoverage();
   }
 
-  private clearGhost(): void {
+  /** Build (or rebuild) the translucent ghost preview for a building type and shape variant. */
+  private buildGhostModel(tool: BuildingType, variant: number): void {
+    const model = createBuildingModel(tool, 4242 + tool.length * 17, variant);
+    this.ghostModel = model;
+    this.ghostVariant = variant;
+    const hide = (o: THREE.Object3D): void => {
+      if (o.userData.noGhost) {
+        o.visible = false;
+        return;
+      }
+      for (const c of o.children) hide(c);
+    };
+    hide(model.group);
+    const meshes: THREE.Mesh[] = [];
+    model.group.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if ((mesh as unknown as { isMesh?: boolean }).isMesh) {
+        mesh.material = this.ghostMatValid;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+        mesh.renderOrder = 5;
+        meshes.push(mesh);
+      }
+    });
+    this.ghostMeshes = meshes;
+    const root = new THREE.Group();
+    root.add(model.group);
+    root.visible = false;
+    this.ghostRoot = root;
+    this.ghostLayer.add(root);
+  }
+
+  private discardGhostModel(): void {
     if (this.ghostRoot) this.ghostLayer.remove(this.ghostRoot);
     this.ghostModel?.dispose?.();
     this.ghostModel = null;
     this.ghostRoot = null;
     this.ghostMeshes = [];
+    this.ghostVariant = -1;
+  }
+
+  private clearGhost(): void {
+    this.discardGhostModel();
     this.ghostShown = false;
   }
 
@@ -275,11 +299,21 @@ export class GameWorld {
       box.position.y = 0.45;
       this.ghostRoot.visible = true;
     } else {
-      this.ghostRoot.position.set(cx, 0.03, cz);
-      this.ghostRoot.rotation.y = (update.rot * Math.PI) / 2;
-      const m = update.valid ? this.ghostMatValid : this.ghostMatInvalid;
-      for (const mesh of this.ghostMeshes) mesh.material = m;
-      this.ghostRoot.visible = true;
+      // the road ghost previews the junction shape it would become against the existing roads
+      if (this.ghostTool === 'road') {
+        const mask = this.roadMaskAt(update.gx, update.gz);
+        if (mask !== this.ghostVariant) {
+          this.discardGhostModel();
+          this.buildGhostModel('road', mask);
+        }
+      }
+      if (this.ghostRoot) {
+        this.ghostRoot.position.set(cx, 0.03, cz);
+        this.ghostRoot.rotation.y = this.ghostTool === 'road' ? 0 : (update.rot * Math.PI) / 2;
+        const m = update.valid ? this.ghostMatValid : this.ghostMatInvalid;
+        for (const mesh of this.ghostMeshes) mesh.material = m;
+        this.ghostRoot.visible = true;
+      }
     }
     this.ghostShown = true;
     if (this.ghostTool === 'well') {

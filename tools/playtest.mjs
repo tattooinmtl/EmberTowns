@@ -47,6 +47,11 @@ const varies = (vals, eps = 1e-4) => {
   return Math.max(...nums) - Math.min(...nums) > eps;
 };
 const round = (v) => (typeof v === 'number' ? Math.round(v * 1e4) / 1e4 : v);
+const roadProbeOf = (pr, s, gx, gz) => {
+  const b = s.buildings.find((x) => x.type === 'road' && x.gx === gx && x.gz === gz);
+  const v = b ? pr.views[b.id] : undefined;
+  return v ? { kind: v.roadKind, mask: v.roadMask } : null;
+};
 
 const srv = await startStaticServer(dist);
 const browser = await chromium.launch({ executablePath: EDGE, headless: true, args: LAUNCH_ARGS });
@@ -583,6 +588,13 @@ async function runDesktop() {
   s = await snap();
   const newRoads = roadCells.filter(([gx, gz]) => s.buildings.some((b) => b.type === 'road' && b.gx === gx && b.gz === gz));
   check('dragging with the Road tool paints a column of 5 connected roads', roadTool === 'road' && newRoads.length === 5 && s.coins === beforeRoad.coins - 20, `placed=${newRoads.length}/5 coins ${beforeRoad.coins}->${s.coins}`);
+  {
+    const prDrag = await probes();
+    const top = roadProbeOf(prDrag, s, 8, 10);
+    const mid = roadProbeOf(prDrag, s, 8, 11);
+    const low = roadProbeOf(prDrag, s, 8, 14);
+    check('freshly dragged road auto-shapes into dead-ends and a straight run', top && top.kind === 'end' && top.mask === 4 && mid && mid.kind === 'straight' && mid.mask === 5 && low && low.kind === 'end' && low.mask === 1, JSON.stringify({ top, mid, low }));
+  }
   await page.keyboard.press('Escape');
   await sleep(240);
   check('Escape cancels the road tool', (await activeTool()) === null);
@@ -620,9 +632,43 @@ async function runDesktop() {
   const roadPlan = [];
   for (let z = 8; z <= 16; z++) roadPlan.push([4, z]);
   roadPlan.push([8, 8], [8, 9], [5, 11], [6, 11], [7, 11], [9, 14], [10, 14], [11, 14], [16, 15], [17, 15], [18, 15], [19, 15], [20, 15], [21, 15], [22, 15], [4, 17], [4, 18]);
+  // junctions: west arm turns (8,11) into a T; [7,14] + [8,15] complete a 4-way cross at (8,14); [9,15] adds a corner and a T at (9,14)
+  roadPlan.push([7, 14], [8, 15], [9, 15]);
   await placeRoadCells(roadPlan);
   await page.keyboard.press('Escape');
   await sleep(200);
+  {
+    const prRoads = await probes();
+    const sRoads = await snap();
+    const roadExpect = [
+      [12, 11, 'end', 4], [12, 12, 'straight', 5], [12, 15, 't', 7], [13, 15, 'straight', 10], [15, 15, 'straight', 10],
+      [8, 8, 'end', 4], [8, 11, 't', 13], [8, 14, 'cross', 15], [7, 14, 'end', 2], [8, 15, 'corner', 3], [9, 15, 'corner', 9],
+      [4, 8, 'end', 4], [4, 11, 't', 7], [5, 11, 'straight', 10], [9, 14, 't', 14], [11, 14, 'straight', 10], [4, 18, 'end', 1], [22, 15, 'end', 8],
+    ];
+    const roadMiss = roadExpect.filter(([gx, gz, kind, mask]) => {
+      const p = roadProbeOf(prRoads, sRoads, gx, gz);
+      return !p || p.kind !== kind || p.mask !== mask;
+    }).map(([gx, gz, kind, mask]) => `${gx},${gz} want ${kind}:${mask} got ${JSON.stringify(roadProbeOf(prRoads, sRoads, gx, gz))}`);
+    check('road tiles auto-place T-junction, 4-way cross, corner, straight and dead-end models from their neighbours', roadMiss.length === 0, roadMiss.length ? roadMiss.join(' | ') : `${roadExpect.length} tiles ok`);
+    const roadAll = await ev(() => {
+      const e = window.__ember;
+      const p = e.probes();
+      const sn = e.snapshot();
+      const roads = sn.buildings.filter((b) => b.type === 'road');
+      const set = new Set(roads.map((b) => b.gx + ',' + b.gz));
+      let bad = 0;
+      const kinds = {};
+      for (const b of roads) {
+        const v = p.views[b.id];
+        if (!v || typeof v.roadMask !== 'number') { bad += 1; continue; }
+        const want = (set.has(b.gx + ',' + (b.gz - 1)) ? 1 : 0) | (set.has((b.gx + 1) + ',' + b.gz) ? 2 : 0) | (set.has(b.gx + ',' + (b.gz + 1)) ? 4 : 0) | (set.has((b.gx - 1) + ',' + b.gz) ? 8 : 0);
+        if (v.roadMask !== want) bad += 1;
+        kinds[v.roadKind] = (kinds[v.roadKind] || 0) + 1;
+      }
+      return { total: roads.length, bad, kinds };
+    });
+    check('every road tile model matches its live neighbour mask', roadAll.total >= 45 && roadAll.bad === 0 && roadAll.kinds.cross >= 1 && roadAll.kinds.t >= 4 && roadAll.kinds.corner >= 1 && roadAll.kinds.straight >= 10 && roadAll.kinds.end >= 6, JSON.stringify(roadAll));
+  }
 
   await earned(60, 'second well');
   const well2 = await place('well', 5, 13);
@@ -741,6 +787,16 @@ async function runDesktop() {
   }
   await sleep(1600);
   await shot('desktop-11-showcase-rotated.png', 500);
+  await page.locator('#camera-controls [data-cam="home"]').click();
+  await sleep(1300);
+
+  // close-up of the auto-shaped junctions (T, corner and open 4-way cross) inside the finished town
+  await ev(() => {
+    const c = window.__ember.cam;
+    c.tx = -5.4; c.tz = 0.9; c.dist = 12.5; c.pitch = 0.82; c.yaw = 0.68;
+  });
+  await sleep(1400);
+  await shot('desktop-15-junction.png', 400);
   await page.locator('#camera-controls [data-cam="home"]').click();
   await sleep(1300);
 

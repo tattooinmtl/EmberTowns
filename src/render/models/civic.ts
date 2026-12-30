@@ -8,41 +8,105 @@ import {
   addSack, type GrazerHandle, type GrazerSpec, type SmokeHandle, type FlagHandle,
 } from '../fx';
 import { handle, activeOf, type ModelHandle, type ModelUpdater } from './base';
+import { ROAD_E, ROAD_N, ROAD_S, ROAD_W, roadKind } from '../roadShape';
 
 // ================================================================== road
 
-export function createRoad(seed: number): ModelHandle {
-  // Packed dirt road: earthy slab, worn centre strip, two wheel ruts, scattered pebbles and grass tufts.
+export function createRoad(seed: number, mask: number = ROAD_N | ROAD_S): ModelHandle {
+  // Packed dirt road tile whose shape follows its neighbouring roads:
+  // isolated patch, dead-end, straight, corner, T-junction or a 4-way cross with open hub discs so streets truly connect.
   const g = new THREE.Group();
   const r = rng((seed + 17) * 9973);
+  const m = mask & 15;
+  const kind = roadKind(m);
+  const hasN = (m & ROAD_N) !== 0;
+  const hasE = (m & ROAD_E) !== 0;
+  const hasS = (m & ROAD_S) !== 0;
+  const hasW = (m & ROAD_W) !== 0;
+  const wornMat = mat('#bd9c6c', { roughness: 1 });
+  const rutMat = mat('#87673f', { roughness: 1 });
+
+  // full-tile base so neighbouring tiles never leave a seam
   addBox(g, 0.995, 0.05, 0.995, mat('#8f6f49', { roughness: 1 }), 0, 0.025, 0, 0, { cast: false });
-  addBox(g, 0.955, 0.03, 0.955, mat('#aa885c', { roughness: 1 }), 0, 0.052, 0, 0, { cast: false });
-  addBox(g, 0.34, 0.012, 0.92, mat('#bd9c6c', { roughness: 1 }), 0, 0.07, 0, 0, { cast: false });
-  for (const sx of [-1, 1]) {
-    addBox(g, 0.09, 0.014, 0.94, mat('#87673f', { roughness: 1 }), sx * 0.215, 0.072, 0, (r() - 0.5) * 0.03, { cast: false });
-  }
-  // dirt patches spilling over the edges so neighbouring tiles blend organically
+  // dirt reaches the tile edge so adjoining road tiles read as one continuous street
+  addBox(g, 0.998, 0.03, 0.998, mat('#aa885c', { roughness: 1 }), 0, 0.052, 0, 0, { cast: false });
+  // dirt patches spilling over the edges soften the outline against the grass
   for (let i = 0; i < 4; i++) {
     const a = r() * Math.PI * 2;
-    addBox(g, 0.2 + r() * 0.12, 0.02, 0.16 + r() * 0.1, mat(r() > 0.5 ? '#a58358' : '#9c7b51', { roughness: 1 }), Math.cos(a) * 0.42, 0.066, Math.sin(a) * 0.42, a, { cast: false });
+    addBox(g, 0.18 + r() * 0.1, 0.02, 0.15 + r() * 0.09, mat(r() > 0.5 ? '#a58358' : '#9c7b51', { roughness: 1 }), Math.cos(a) * 0.4, 0.064, Math.sin(a) * 0.4, a, { cast: false });
   }
+
+  const arms: Array<[number, number]> = [];
+  if (hasN) arms.push([0, -1]);
+  if (hasE) arms.push([1, 0]);
+  if (hasS) arms.push([0, 1]);
+  if (hasW) arms.push([-1, 0]);
+
+  if (kind === 'straight') {
+    // one unbroken run across the tile with two wheel ruts
+    const ns = hasN || hasS;
+    addBox(g, ns ? 0.34 : 0.998, 0.012, ns ? 0.998 : 0.34, wornMat, 0, 0.07, 0, 0, { cast: false });
+    for (const s of [-1, 1]) {
+      addBox(g, ns ? 0.09 : 0.998, 0.014, ns ? 0.998 : 0.09, rutMat, ns ? s * 0.215 : 0, 0.072, ns ? 0 : s * 0.215, 0, { cast: false });
+    }
+  } else if (kind === 'isolated') {
+    addCyl(g, 0.33, 0.35, 0.012, wornMat, 0, 0.072, 0, 16, 0, 0, { cast: false });
+    addCyl(g, 0.17, 0.17, 0.011, mat('#b59464', { roughness: 1 }), 0, 0.0735, 0, 12, 0, 0, { cast: false });
+  } else {
+    // junction tile: an open hub disc plus a worn arm and ruts towards every connected neighbour
+    const hubR = arms.length === 4 ? 0.34 : arms.length === 3 ? 0.32 : arms.length === 2 ? 0.31 : 0.30;
+    addCyl(g, hubR, hubR, 0.014, wornMat, 0, 0.0735, 0, 20, 0, 0, { cast: false });
+    addCyl(g, hubR * 0.52, hubR * 0.52, 0.012, mat('#b59464', { roughness: 1 }), 0, 0.075, 0, 14, 0, 0, { cast: false });
+    const a0 = hubR - 0.10;
+    const armLen = 0.5 - a0;
+    const armMid = (0.5 + a0) / 2;
+    for (const [dx, dz] of arms) {
+      const horizontal = dz === 0;
+      // worn band from under the hub to the tile edge
+      addBox(g, horizontal ? armLen : 0.34, 0.012, horizontal ? 0.34 : armLen, wornMat, dx * armMid, 0.07, dz * armMid, 0, { cast: false });
+      // two wheel ruts, their inner ends tucked under the hub disc
+      for (const s of [-1, 1]) {
+        const lat = s * 0.215;
+        addBox(g, horizontal ? 0.26 : 0.09, 0.014, horizontal ? 0.09 : 0.26, rutMat, horizontal ? dx * 0.37 : lat, 0.072, horizontal ? lat : dz * 0.37, 0, { cast: false });
+      }
+    }
+  }
+
+  // low earth berms along sides that face open ground instead of another road
+  const bermMat = mat('#7e6040', { roughness: 1 });
+  const sides: Array<[boolean, number, number]> = [
+    [hasN, 0, -1], [hasE, 1, 0], [hasS, 0, 1], [hasW, -1, 0],
+  ];
+  for (const [connected, sx, sz] of sides) {
+    if (connected) continue;
+    const alongX = sz !== 0;
+    addBox(g, alongX ? 0.82 : 0.075, 0.022, alongX ? 0.075 : 0.82, bermMat, sx * 0.445, 0.07, sz * 0.445, 0, { cast: false });
+  }
+
   // pebbles and cart debris
   const pebCols = [PAL.stoneWarm, PAL.stone, PAL.stoneLight, '#7d6a50'];
   for (let i = 0; i < 6; i++) {
-    const px = (r() - 0.5) * 0.78;
-    const pz = (r() - 0.5) * 0.78;
-    addDodeca(g, 0.025 + r() * 0.03, mat(pebCols[Math.floor(r() * pebCols.length)]), px, 0.078, pz, 1.2, 0.6, 1, r() * 3, { cast: false });
+    const px = (r() - 0.5) * 0.76;
+    const pz = (r() - 0.5) * 0.76;
+    addDodeca(g, 0.022 + r() * 0.026, mat(pebCols[Math.floor(r() * pebCols.length)]), px, 0.082, pz, 1.2, 0.6, 1, r() * 3, { cast: false });
   }
   // straw wisps
   for (let i = 0; i < 2; i++) {
-    addBox(g, 0.16, 0.012, 0.03, mat(PAL.wheat), (r() - 0.5) * 0.5, 0.079, (r() - 0.5) * 0.6, r() * 3, { cast: false });
+    addBox(g, 0.15, 0.01, 0.028, mat(PAL.wheat), (r() - 0.5) * 0.5, 0.081, (r() - 0.5) * 0.6, r() * 3, { cast: false });
   }
-  const tufts: Array<[number, number]> = [[-0.44, 0.43], [0.44, -0.43], [-0.43, -0.42]];
-  for (const [tx, tz] of tufts) {
-    addCone(g, 0.04, 0.11, mat(PAL.grassDark), tx, 0.078, tz, 4, 0, (r() - 0.5) * 0.4, { cast: false });
-    addCone(g, 0.03, 0.08, mat(PAL.grass), tx + 0.04, 0.064, tz - 0.03, 4, 0, (r() - 0.5) * 0.4, { cast: false });
+  // grass tufts creeping in along the sides that face open ground
+  const tuftCands: Array<[number, number]> = [];
+  if (!hasN) tuftCands.push([-0.36, -0.44], [0.36, -0.44]);
+  if (!hasS) tuftCands.push([-0.36, 0.44], [0.36, 0.44]);
+  if (!hasW) tuftCands.push([-0.44, -0.36], [-0.44, 0.36]);
+  if (!hasE) tuftCands.push([0.44, -0.36], [0.44, 0.36]);
+  for (const [tx, tz] of tuftCands) {
+    if (r() > 0.62) continue;
+    addCone(g, 0.038, 0.1, mat(PAL.grassDark), tx, 0.08, tz, 4, 0, (r() - 0.5) * 0.4, { cast: false });
+    addCone(g, 0.028, 0.075, mat(PAL.grass), tx + 0.035, 0.067, tz - 0.028, 4, 0, (r() - 0.5) * 0.4, { cast: false });
   }
-  return handle(g, []);
+
+  return handle(g, [], [], () => ({ roadKind: kind, roadMask: m, roadArms: arms.length }));
 }
 
 // ================================================================== stone wall
