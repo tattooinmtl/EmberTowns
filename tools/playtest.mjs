@@ -52,6 +52,19 @@ const roadProbeOf = (pr, s, gx, gz) => {
   const v = b ? pr.views[b.id] : undefined;
   return v ? { kind: v.roadKind, mask: v.roadMask } : null;
 };
+// independent neighbour-mask calculation used to verify the ghost preview against the snapshot
+const roadMaskFromSnap = (s, gx, gz) => {
+  const has = (x, z) => s.buildings.some((b) => b.type === 'road' && b.gx === x && b.gz === z);
+  return (has(gx, gz - 1) ? 1 : 0) | (has(gx + 1, gz) ? 2 : 0) | (has(gx, gz + 1) ? 4 : 0) | (has(gx - 1, gz) ? 8 : 0);
+};
+const roadKindOfMask = (m) => {
+  const n = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+  if (n === 0) return 'isolated';
+  if (n === 1) return 'end';
+  if (n === 2) return (m & 5) === 5 || (m & 10) === 10 ? 'straight' : 'corner';
+  if (n === 3) return 't';
+  return 'cross';
+};
 
 const srv = await startStaticServer(dist);
 const browser = await chromium.launch({ executablePath: EDGE, headless: true, args: LAUNCH_ARGS });
@@ -98,6 +111,19 @@ async function runDesktop() {
     await ev(([x, z]) => { window.__ember.cam.tx = x; window.__ember.cam.tz = z; }, [tx, tz]);
     await sleep(1300);
   };
+
+  // Hover the Road tool over a cell and read both the ghost and the shape of the ghost model on screen.
+  const hoverRoadGhost = async (gx, gz) => {
+    const sNow = await snap();
+    const wantMask = roadMaskFromSnap(sNow, gx, gz);
+    const wantKind = roadKindOfMask(wantMask);
+    await moveToFootprint(gx, gz, 1, 1);
+    await sleep(240);
+    const g = await ghost();
+    const pr = await probes();
+    return { gx, gz, wantKind, wantMask, ghost: g, shape: pr.ghost };
+  };
+  const ghostOk = (r) => !!r.ghost && r.ghost.tool === 'road' && r.ghost.gx === r.gx && r.ghost.gz === r.gz && r.ghost.valid === true && !!r.shape && r.shape.visible === true && r.shape.roadMask === r.wantMask && r.shape.roadKind === r.wantKind;
 
   let lastCardCost = 0;
   async function pickTool(type, rot = 0) {
@@ -668,6 +694,54 @@ async function runDesktop() {
       return { total: roads.length, bad, kinds };
     });
     check('every road tile model matches its live neighbour mask', roadAll.total >= 45 && roadAll.bad === 0 && roadAll.kinds.cross >= 1 && roadAll.kinds.t >= 4 && roadAll.kinds.corner >= 1 && roadAll.kinds.straight >= 10 && roadAll.kinds.end >= 6, JSON.stringify(roadAll));
+  }
+
+  // ---- road ghost preview: hovering the Road tool must show the junction shape BEFORE painting
+  {
+    const roadSel = await pickTool('road');
+    await panCamera(-6.0, 0.0);
+    // free cells beside the showcase roads: dead-ends and corners against the existing network
+    const staticCells = [[3, 11], [8, 16], [11, 15], [7, 13]];
+    const staticGhosts = [];
+    for (const [gx, gz] of staticCells) staticGhosts.push(await hoverRoadGhost(gx, gz));
+    check('road tool ghost previews the dead-end and corner it would add beside existing roads', roadSel === 'road' && staticGhosts.every(ghostOk) && staticGhosts.some((r) => r.wantKind === 'end') && staticGhosts.some((r) => r.wantKind === 'corner'), JSON.stringify(staticGhosts.map((r) => ({ at: r.gx + ',' + r.gz, want: r.wantKind + ':' + r.wantMask, got: r.shape ? r.shape.roadKind + ':' + r.shape.roadMask : null, valid: r.ghost ? r.ghost.valid : null }))));
+
+    // build a temporary set of road arms in an open corner to preview isolated, T-junction and 4-way cross ghosts
+    await panCamera(-8.5, 9.5);
+    const clickRoadCell = async (gx, gz) => {
+      const pt = await moveToFootprint(gx, gz, 1, 1);
+      await page.mouse.click(pt.x, pt.y, { button: 'left' });
+      await sleep(220);
+    };
+    const iso = await hoverRoadGhost(5, 23);
+    await clickRoadCell(5, 22);
+    await clickRoadCell(4, 23);
+    await clickRoadCell(5, 24);
+    const tGhost = await hoverRoadGhost(5, 23);
+    const cornerGhost = await hoverRoadGhost(4, 22);
+    await clickRoadCell(6, 23);
+    const crossGhost = await hoverRoadGhost(5, 23);
+    const built = await snap();
+    const armCells = [[5, 22], [4, 23], [5, 24], [6, 23]];
+    const armsOk = armCells.every(([gx, gz]) => built.buildings.some((b) => b.type === 'road' && b.gx === gx && b.gz === gz));
+    check('road tool ghost previews isolated, T-junction and open 4-way cross shapes before painting', iso.wantMask === 0 && ghostOk(iso) && tGhost.wantKind === 't' && tGhost.wantMask === 13 && ghostOk(tGhost) && cornerGhost.wantKind === 'corner' && cornerGhost.wantMask === 6 && ghostOk(cornerGhost) && crossGhost.wantKind === 'cross' && crossGhost.wantMask === 15 && ghostOk(crossGhost) && armsOk, JSON.stringify({ iso: iso.shape, t: tGhost.shape, corner: cornerGhost.shape, cross: crossGhost.shape, armsOk }));
+
+    // clean up the temporary arms through the demolish tool
+    await page.keyboard.press('x');
+    await sleep(220);
+    for (const [gx, gz] of armCells) {
+      const pt = await moveToFootprint(gx, gz, 1, 1);
+      await page.mouse.click(pt.x, pt.y, { button: 'left' });
+      await sleep(240);
+    }
+    await page.keyboard.press('Escape');
+    await sleep(220);
+    const afterGhostTest = await snap();
+    const leftArms = armCells.filter(([gx, gz]) => afterGhostTest.buildings.some((b) => b.type === 'road' && b.gx === gx && b.gz === gz));
+    const prClean = await probes();
+    check('temporary ghost-test roads are demolished cleanly', leftArms.length === 0 && prClean.ghost.roadMask === null && prClean.ghost.visible === false, `left=${JSON.stringify(leftArms)} ghost=${JSON.stringify(prClean.ghost)}`);
+    await page.locator('#camera-controls [data-cam="home"]').click();
+    await sleep(1500);
   }
 
   await earned(60, 'second well');

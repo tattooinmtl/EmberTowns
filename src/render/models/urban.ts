@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import {
-  PAL, BASE, mat, addBox, addCyl, addCone, addIco, addGable, addPlinth, addBeamFrame, torusGeo, hash2,
+  PAL, BASE, mat, addBox, addCyl, addCone, addIco, addGable, addSoilBase, addBeamFrame, torusGeo, hash2,
 } from '../prims';
 import {
   makeFlag, makeBunting, makeSmoke, makeVillager, walkEllipse, addProduceCrate, addCrate, addSack,
@@ -46,7 +46,7 @@ export function createBakery(seed: number): ModelHandle {
   const up: ModelUpdater[] = [];
   const disposers: Array<() => void> = [];
   const phase = hash2(seed, 101) * 6.28;
-  addPlinth(g, 1.92, 1.9, mat(PAL.stoneWarm));
+  addSoilBase(g, 1.92, 1.9, seed);
 
   // shop body
   const cx = -0.14;
@@ -161,7 +161,7 @@ export function createSlaughterhouse(seed: number): ModelHandle {
   const g = new THREE.Group();
   const up: ModelUpdater[] = [];
   const phase = hash2(seed, 113) * 6.28;
-  addPlinth(g, 1.92, 1.9, mat(PAL.stone));
+  addSoilBase(g, 1.92, 1.9, seed);
 
   // stone-and-plaster butchery
   const cz = -0.32;
@@ -249,7 +249,7 @@ export function createGeneralStore(seed: number): ModelHandle {
   const up: ModelUpdater[] = [];
   const disposers: Array<() => void> = [];
   const phase = hash2(seed, 131) * 6.28;
-  addPlinth(g, 1.92, 1.9, mat(PAL.stoneWarm));
+  addSoilBase(g, 1.92, 1.9, seed);
 
   // shop body at the back
   const cz = -0.42;
@@ -344,7 +344,7 @@ export function createMeatMarket(seed: number): ModelHandle {
   const up: ModelUpdater[] = [];
   const disposers: Array<() => void> = [];
   const phase = hash2(seed, 149) * 6.28;
-  addPlinth(g, 1.92, 1.9, mat(PAL.stone));
+  addSoilBase(g, 1.92, 1.9, seed);
 
   const cz = -0.42;
   addBox(g, 1.54, 0.3, 0.88, mat(PAL.stoneDark), 0, BASE + 0.15, cz);

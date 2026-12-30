@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import {
-  PAL, BASE, mat, addBox, addCyl, addCone, addIco, addDodeca, addGable, addPlinth, addBeamFrame,
+  PAL, BASE, mat, addBox, addCyl, addCone, addIco, addDodeca, addGable, addSoilBase, addBeamFrame,
   torusGeo, rng, fract, smoothstep, hash2,
 } from '../prims';
 import {
@@ -299,7 +299,7 @@ export function createHouse(seed: number): ModelHandle {
   const phase = hash2(seed, 31) * 6.28;
   const up: ModelUpdater[] = [];
   const disposers: Array<() => void> = [];
-  addPlinth(g, 1.94, 1.9, mat(PAL.stoneWarm));
+  addSoilBase(g, 1.94, 1.9, seed);
 
   // cottage body (left/back half of the plot)
   const cx = -0.39;
@@ -478,7 +478,7 @@ export function createTownHall(seed: number): ModelHandle {
   const phase = hash2(seed, 41) * 6.28;
   const up: ModelUpdater[] = [];
   const disposers: Array<() => void> = [];
-  addPlinth(g, 3.86, 2.74, mat(PAL.stoneLight));
+  addSoilBase(g, 3.86, 2.74, seed);
 
   // front steps
   addBox(g, 1.5, 0.1, 0.16, mat(PAL.stone), 0, 0.05, 1.33);
@@ -646,7 +646,7 @@ export function createStorage(seed: number): ModelHandle {
   const phase = hash2(seed, 53) * 6.28;
   const up: ModelUpdater[] = [];
   const disposers: Array<() => void> = [];
-  addPlinth(g, 1.92, 1.9, mat(PAL.stone));
+  addSoilBase(g, 1.92, 1.9, seed);
 
   // barn body
   addBox(g, 1.58, 0.24, 1.18, mat(PAL.stone), 0, BASE + 0.12, -0.14);

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { PAL, BASE, mat, addBox, addCyl, addCone, addIco, addDodeca, addGable, addPlinth, addBeamFrame, torusGeo, rng, fract, hash2 } from '../prims';
+import { PAL, BASE, mat, addBox, addCyl, addCone, addIco, addDodeca, addGable, addSoilBase, addBeamFrame, torusGeo, rng, fract, hash2 } from '../prims';
 import { makeFlag, makeBunting, makeSmoke, makeVillager, walkEllipse } from '../fx';
 import { handle, activeOf, type ModelHandle, type ModelUpdater } from './base';
 
@@ -53,10 +53,10 @@ export function createSchool(seed: number): ModelHandle {
   const r = rng((seed + 31) * 7919);
   const up: ModelUpdater[] = [];
   const disposers: Array<() => void> = [];
-  addPlinth(g, 1.94, 1.9, mat(PAL.stoneWarm));
+  addSoilBase(g, 1.94, 1.9, seed);
 
-  // schoolyard: packed earth with stepping stones at the front (+z)
-  addBox(g, 1.72, 0.03, 0.56, mat('#c3a878', { roughness: 1 }), 0, 0.155, 0.55, 0, { cast: false });
+  // schoolyard: packed dirt with stepping stones at the front (+z)
+  addBox(g, 1.72, 0.03, 0.56, mat('#a9865a', { roughness: 1 }), 0, 0.155, 0.55, 0, { cast: false });
   for (let i = 0; i < 4; i++) {
     addCyl(g, 0.07 + r() * 0.02, 0.08 + r() * 0.02, 0.02, mat(PAL.stoneLight), -0.62 + i * 0.41, 0.18, 0.36 + (i % 2) * 0.34, 7, 0, 0, { cast: false });
   }
@@ -184,13 +184,18 @@ export function createPark(seed: number): ModelHandle {
   const up: ModelUpdater[] = [];
   const disposers: Array<() => void> = [];
 
-  // stone kerb + mown lawn
-  addBox(g, 2.98, 0.07, 2.98, mat(PAL.stoneWarm), 0, 0.035, 0, 0, { cast: false });
+  // soil kerb with loose dirt patches + mown lawn
+  addBox(g, 2.98, 0.07, 2.98, mat(PAL.soilDark, { roughness: 1 }), 0, 0.035, 0, 0, { cast: false });
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2 + 0.3;
+    const rad = 1.44;
+    addBox(g, 0.16 + r() * 0.12, 0.012, 0.09 + r() * 0.07, mat(i % 2 ? PAL.soil : PAL.soilLight, { roughness: 1 }), Math.cos(a) * rad, 0.072, Math.sin(a) * rad, a, { cast: false });
+  }
   addBox(g, 2.8, 0.07, 2.8, mat(PAL.grassLight, { roughness: 1 }), 0, 0.07, 0, 0, { cast: false });
   const LAWN = 0.105;
 
-  // entrance path from the front edge to the pond shore
-  addBox(g, 0.52, 0.035, 1.12, mat('#c8b084', { roughness: 1 }), 0, LAWN + 0.02, 0.93, 0, { cast: false });
+  // dirt entrance path from the front edge to the pond shore
+  addBox(g, 0.52, 0.035, 1.12, mat('#b08c5c', { roughness: 1 }), 0, LAWN + 0.02, 0.93, 0, { cast: false });
   for (const sz of [0.56, 0.9, 1.24]) {
     addCyl(g, 0.12, 0.13, 0.02, mat(PAL.stoneLight), 0, LAWN + 0.045, sz, 8, 0, 0, { cast: false });
   }

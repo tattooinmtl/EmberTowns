@@ -173,10 +173,35 @@ export function addGable(parent: THREE.Object3D | null, span: number, height: nu
   return finish(mesh, parent, o);
 }
 
-/** Stone plinth; its top sits at y = 0.14. */
-export function addPlinth(parent: THREE.Object3D, w: number, d: number, m: THREE.Material = mat(PAL.stone), h = 0.14): void {
-  addBox(parent, w - 0.02, 0.045, d - 0.02, mat(PAL.stoneDark), 0, 0.0225, 0);
-  addBox(parent, w - 0.08, h - 0.045, d - 0.08, m, 0, 0.045 + (h - 0.045) / 2, 0);
+/** Ground-soil building base: dark packed-earth rim, soil body, loose dirt patches, pebbles and grass tufts. Top sits at y = h (BASE by default). */
+export function addSoilBase(parent: THREE.Object3D, w: number, d: number, seed = 1, h = 0.14): void {
+  const r = rng((seed + 41) * 7919 + Math.round(w * 100) * 17 + Math.round(d * 100));
+  // dark compacted earth rim at ground level
+  addBox(parent, w - 0.02, 0.045, d - 0.02, mat(PAL.soilDark, { roughness: 1 }), 0, 0.0225, 0, 0, { cast: false });
+  // packed soil body, top at h
+  const bodyH = h - 0.045;
+  addBox(parent, w - 0.08, bodyH, d - 0.08, mat(PAL.soil, { roughness: 1 }), 0, 0.045 + bodyH / 2, 0, 0, { cast: false });
+  // loose dirt and soil patches across the top so the ground reads as earth, not a flat slab
+  const patchCols = [PAL.soilLight, '#7a5a3c', '#5f412c', '#8d6841', '#6b4a31'];
+  const patches = Math.max(6, Math.round(w * d * 2.4));
+  for (let i = 0; i < patches; i++) {
+    const px = (r() - 0.5) * (w - 0.4);
+    const pz = (r() - 0.5) * (d - 0.4);
+    addBox(parent, 0.14 + r() * 0.3, 0.01, 0.12 + r() * 0.26, mat(patchCols[Math.floor(r() * patchCols.length)], { roughness: 1 }), px, h - 0.004, pz, r() * 3, { cast: false });
+  }
+  // soil clods, pebbles and stray grass tufts around the edges
+  const clods = Math.max(5, Math.round((w + d) * 1.2));
+  for (let i = 0; i < clods; i++) {
+    const edge = i % 4;
+    const along = r() - 0.5;
+    const px = edge === 0 ? (w / 2 - 0.15) : edge === 1 ? -(w / 2 - 0.15) : along * (w - 0.36);
+    const pz = edge === 2 ? (d / 2 - 0.15) : edge === 3 ? -(d / 2 - 0.15) : along * (d - 0.36);
+    if (i % 3 === 2) {
+      addCone(parent, 0.032, 0.075, mat(i % 2 ? PAL.grassDark : PAL.grass), px, h + 0.036, pz, 4, 0, (r() - 0.5) * 0.4, { cast: false });
+    } else {
+      addDodeca(parent, 0.022 + r() * 0.02, mat(i % 2 ? PAL.stone : '#6d6355', { roughness: 1 }), px, h + 0.006, pz, 1.3, 0.55, 1.1, r() * 3, { cast: false });
+    }
+  }
 }
 
 export const BASE = 0.14; // top surface of plinths

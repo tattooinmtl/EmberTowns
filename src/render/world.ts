@@ -9,7 +9,7 @@ import { buildConnectorLayer } from './connectors';
 import { VillagerSystem, type LifeProbe } from './villagers';
 import { createBuildingModel, type ModelHandle } from './models';
 import { addBox, boxGeo } from './prims';
-import { ROAD_N, ROAD_S, roadMask } from './roadShape';
+import { ROAD_N, ROAD_S, roadKind, roadMask } from './roadShape';
 
 export type Tool = BuildingType | 'demolish';
 
@@ -422,11 +422,13 @@ export class GameWorld {
     this.renderer.render(this.scene, this.cam.camera);
   }
 
-  getProbes(): { views: Record<string, Record<string, number | string | boolean>>; traffic: { x: number; z: number; visible: number }; connectors: { count: number }; life: LifeProbe; viewCount: number; ghostVisible: boolean; coverageVisible: boolean; selected: string | null } {
+  getProbes(): { views: Record<string, Record<string, number | string | boolean>>; traffic: { x: number; z: number; visible: number }; connectors: { count: number }; life: LifeProbe; viewCount: number; ghostVisible: boolean; ghost: { visible: boolean; roadMask: number | null; roadKind: string | null }; coverageVisible: boolean; selected: string | null } {
     const views: Record<string, Record<string, number | string | boolean>> = {};
     for (const [id, v] of this.views) {
       views[id] = { type: v.type, ...(v.model.probe?.() ?? {}) };
     }
+    // shape variant of the translucent road ghost currently on screen (null when no road ghost is shown)
+    const ghostRoadMask = this.ghostTool === 'road' && this.ghostShown && this.ghostRoot ? this.ghostVariant : null;
     return {
       views,
       traffic: this.traffic.probe(),
@@ -434,6 +436,7 @@ export class GameWorld {
       life: this.villagers.probe(),
       viewCount: this.views.size,
       ghostVisible: this.ghostShown,
+      ghost: { visible: this.ghostShown, roadMask: ghostRoadMask, roadKind: ghostRoadMask === null ? null : roadKind(ghostRoadMask) },
       coverageVisible: this.coverageGroup.visible,
       selected: this.selected?.id ?? null,
     };
