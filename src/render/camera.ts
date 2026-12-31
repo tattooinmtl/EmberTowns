@@ -20,10 +20,11 @@ export class MapCamera {
   private cdist = 31;
 
   readonly minDist = 11;
-  readonly maxDist = 45;
+  maxDist = 45;
   readonly minPitch = 0.5;
   readonly maxPitch = 1.22;
-  readonly bounds = 14.5;
+  bounds = 14.5;
+  private distScale = 1;
 
   // Framing presets: portrait screens pull back and re-center to fit the town between HUD panels.
   private narrowDefaults = false;
@@ -59,8 +60,18 @@ export class MapCamera {
     this.defTz = narrow ? -0.3 : 0.0;
     this.defYaw = 0.68;
     this.defPitch = 0.86;
-    this.defDist = narrow ? 38 : 31;
+    this.defDist = (narrow ? 38 : 31) * this.distScale;
     if (!this.userAdjusted) this.snapToDefaults();
+  }
+
+  /** Fit pan bounds, zoom range and framing defaults to a map of this half-extent (in world units). */
+  setBounds(half: number): void {
+    this.bounds = half + 0.5;
+    this.distScale = 1 + Math.max(0, half - 14) * 0.04;
+    this.maxDist = Math.max(45, this.bounds * 3.1);
+    this.applyDefaults(this.narrowDefaults);
+    this.snapToDefaults();
+    this.userAdjusted = false;
   }
 
   private snapToDefaults(): void {

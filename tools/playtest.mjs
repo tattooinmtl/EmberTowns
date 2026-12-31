@@ -20,7 +20,7 @@ const FOOT = {
   sheep_farm: [3, 3], cattle_farm: [3, 3], pig_farm: [3, 3], slaughterhouse: [2, 2],
   general_store: [2, 2], meat_market: [2, 2], street_vendor: [1, 1], community_market: [3, 2],
   // Phase 1: paved roads, extraction camps and the Manor House monument
-  paved_road: [1, 1], lumber_camp: [2, 2], stonecutter_camp: [2, 2], forester_camp: [2, 2], gathering_hut: [2, 2], fishing_hut: [2, 2], manor: [3, 3],
+  paved_road: [1, 1], lumber_camp: [2, 2], stonecutter_camp: [2, 2], forester_camp: [2, 2], gathering_hut: [2, 2], fishing_hut: [2, 2], hunting_camp: [2, 2], manor: [3, 3],
 };
 const CAT_OF = {
   wheat_field: 'farming', barley_field: 'farming', well: 'farming',
@@ -29,11 +29,11 @@ const CAT_OF = {
   general_store: 'markets', meat_market: 'markets', street_vendor: 'markets', community_market: 'markets',
   house: 'town', town_hall: 'town', school: 'town', park: 'town', road: 'roads', wall: 'roads', gatehouse: 'roads',
   paved_road: 'roads', manor: 'town',
-  lumber_camp: 'extraction', stonecutter_camp: 'extraction', forester_camp: 'extraction', gathering_hut: 'extraction', fishing_hut: 'extraction',
+  lumber_camp: 'extraction', stonecutter_camp: 'extraction', forester_camp: 'extraction', gathering_hut: 'extraction', fishing_hut: 'extraction', hunting_camp: 'extraction',
 };
 const ALL_TYPES = Object.keys(FOOT);
 // the original 21 types built by the showcase town (Phase 1 types are built and checked in section 13)
-const SHOWCASE_TYPES = ALL_TYPES.filter((t) => !['paved_road', 'lumber_camp', 'stonecutter_camp', 'forester_camp', 'gathering_hut', 'fishing_hut', 'manor'].includes(t));
+const SHOWCASE_TYPES = ALL_TYPES.filter((t) => !['paved_road', 'lumber_camp', 'stonecutter_camp', 'forester_camp', 'gathering_hut', 'fishing_hut', 'hunting_camp', 'manor'].includes(t));
 
 const report = {
   startedAt: new Date().toISOString(), checks: [], screenshots: [], animation: {}, resourcesAfterChain: null,
@@ -261,6 +261,31 @@ async function runDesktop() {
   check('simulation stays frozen while the start menu is open', sFrozenMenu.time === sFrozenMenu2.time && sFrozenMenu2.time === 0 && sFrozenMenu2.coins === 600, `time ${sFrozenMenu.time} -> ${sFrozenMenu2.time}`);
   await shot('desktop-00-start-menu.png', 300);
 
+  const mapUi0 = await ev(() => {
+    const btns = Array.from(document.querySelectorAll('#map-size-list .map-size-btn')).map((b) => ({ size: b.dataset.size, active: b.classList.contains('is-active'), text: (b.textContent || '').replace(/\s+/g, ' ').trim() }));
+    return {
+      btns,
+      continueHidden: document.getElementById('btn-continue').hidden,
+      playLabel: (document.getElementById('btn-play').textContent || '').replace(/\s+/g, ' ').trim(),
+      saveNote: (document.getElementById('start-save')?.textContent || '').trim(),
+      storedSave: localStorage.getItem('embertowns.save.v1'),
+      grid: window.__ember.snapshot().grid,
+    };
+  });
+  check('start menu offers 3 map sizes, defaults to Small 28×28, hides Continue and notes autosave', mapUi0.btns.map((b) => b.size).join(',') === 'small,medium,large' && mapUi0.btns[0].active && mapUi0.btns[0].text.includes('Small') && mapUi0.btns[0].text.includes('28×28') && mapUi0.btns[1].text.includes('Medium') && mapUi0.btns[1].text.includes('44×44') && mapUi0.btns[2].text.includes('Large') && mapUi0.btns[2].text.includes('64×64') && mapUi0.continueHidden === true && mapUi0.playLabel.includes('Small 28×28') && /autosave/i.test(mapUi0.saveNote) && !mapUi0.storedSave && mapUi0.grid === 28, JSON.stringify(mapUi0));
+  await page.locator("#map-size-list [data-size='large']").click();
+  await sleep(520);
+  const mapUiL = await ev(() => ({ grid: window.__ember.snapshot().grid, nodes: window.__ember.snapshot().nodes.length, mapSize: window.__ember.mapSize(), active: document.querySelector('#map-size-list .map-size-btn.is-active')?.dataset.size, play: document.getElementById('btn-play').textContent }));
+  check('choosing Large on the start menu rebuilds the previewed island at 64×64', mapUiL.grid === 64 && mapUiL.mapSize === 'large' && mapUiL.active === 'large' && /Large 64×64/.test(mapUiL.play) && mapUiL.nodes === 178, JSON.stringify(mapUiL));
+  await page.locator("#map-size-list [data-size='medium']").click();
+  await sleep(520);
+  const mapUiM = await ev(() => ({ grid: window.__ember.snapshot().grid, nodes: window.__ember.snapshot().nodes.length, mapSize: window.__ember.mapSize(), active: document.querySelector('#map-size-list .map-size-btn.is-active')?.dataset.size }));
+  check('choosing Medium previews a 44×44 island with the area-scaled node scatter (84 nodes)', mapUiM.grid === 44 && mapUiM.nodes === 84 && mapUiM.mapSize === 'medium' && mapUiM.active === 'medium', JSON.stringify(mapUiM));
+  await page.locator("#map-size-list [data-size='small']").click();
+  await sleep(520);
+  const mapUiS = await ev(() => ({ grid: window.__ember.snapshot().grid, nodes: window.__ember.snapshot().nodes.length, time: window.__ember.snapshot().time, active: document.querySelector('#map-size-list .map-size-btn.is-active')?.dataset.size, play: document.getElementById('btn-play').textContent }));
+  check('switching back to Small restores the 28×28 island (34 nodes) and stays frozen at time 0', mapUiS.grid === 28 && mapUiS.nodes === 34 && mapUiS.time === 0 && mapUiS.active === 'small' && /Small 28×28/.test(mapUiS.play), JSON.stringify(mapUiS));
+
   await page.locator('#btn-options').click();
   await sleep(320);
   const opt0 = await ev(() => {
@@ -380,6 +405,13 @@ async function runDesktop() {
   }));
   check('Start Building closes the start menu, reveals the HUD and starts the simulation at 1×', started.startHidden && !started.bodyClass.includes('in-menu') && started.topbar !== 'none' && started.dock !== 'none' && started.settings.menuOpen === false && started.snap.paused === false && started.snap.speed === 1 && started.snap.time > 0, JSON.stringify({ startHidden: started.startHidden, bodyClass: started.bodyClass, snap: started.snap }));
   check('camera returns to its default framing after leaving the start menu', Math.abs(started.cam.tx + 0.6) < 1e-6 && Math.abs(started.cam.tz) < 1e-6 && Math.abs(started.cam.yaw - 0.68) < 1e-6 && Math.abs(started.cam.dist - 31) < 1e-6, JSON.stringify(started.cam));
+
+  const savedStart = await ev(() => {
+    const raw = localStorage.getItem('embertowns.save.v1');
+    const meta = window.__ember.saveMeta();
+    return { hasRaw: !!raw, len: raw ? raw.length : 0, meta, engineGrid: window.__ember.snapshot().grid };
+  });
+  check('Start Building writes an immediate autosave to localStorage (embertowns.save.v1) with save metadata', savedStart.hasRaw && savedStart.len > 500 && !!savedStart.meta && savedStart.meta.grid === 28 && savedStart.meta.mapSize === 'small' && savedStart.meta.coins === 600 && savedStart.meta.buildings === 15 && savedStart.engineGrid === 28, JSON.stringify({ hasRaw: savedStart.hasRaw, len: savedStart.len, meta: savedStart.meta }));
 
   let s = await snap();
   let p = await probes();
@@ -1431,100 +1463,208 @@ async function runDesktop() {
       await sleep(180);
     }
 
-    // --- 13d. Extraction tab + Lumber Camp harvesting a forest node
+    // --- 13d. Extraction tab + camps bound to their resource nodes (lumber + hunting)
     await page.locator("#dock-tabs [data-cat='extraction']").click();
     await sleep(220);
     const extDock = await ev(() => Array.from(document.querySelectorAll('#dock-cards .build-card')).map((c) => ({ type: c.dataset.type, name: c.querySelector('.card-name')?.textContent ?? '' })));
-    check('Extraction tab lists Lumber Camp, Stonecutter Camp, Forester Camp, Gathering Hut, Fishing Hut + Demolish', extDock.map((c) => c.type).join(',') === 'lumber_camp,stonecutter_camp,forester_camp,gathering_hut,fishing_hut,demolish', JSON.stringify(extDock));
+    check('Extraction tab lists Lumber, Stonecutter, Forester, Gathering, Fishing and Hunting Camps + Demolish', extDock.map((c) => c.type).join(',') === 'lumber_camp,stonecutter_camp,forester_camp,gathering_hut,fishing_hut,hunting_camp,demolish', JSON.stringify(extDock));
 
-    const campPlan = await ev(() => {
+    // plan a 2×2 camp footprint that covers a matching node (drawn in the camp's front-right corner), preferring an isolated node
+    const campPlanFor = async (nodeType) => ev((want) => {
       const s = window.__ember.snapshot();
       const occ = new Set();
       for (const b of s.buildings) for (let x = b.gx; x < b.gx + b.w; x++) for (let z = b.gz; z < b.gz + b.d; z++) occ.add(x + ',' + z);
-      const nodeSet = new Set(s.nodes.map((n) => n.gx + ',' + n.gz));
-      const wells = s.buildings.filter((b) => b.type === 'well').map((w) => ({ x: w.gx + w.w / 2 - 14, z: w.gz + w.d / 2 - 14 }));
-      const free = (x, z) => x >= 1 && z >= 1 && x < 27 && z < 27 && !occ.has(x + ',' + z) && !nodeSet.has(x + ',' + z);
-      const inWell = (cx, cz) => wells.some((w) => Math.hypot(cx - w.x, cz - w.z) <= 6 - 1e-6);
-      const forests = s.nodes.filter((n) => n.type === 'forest' && n.amount > 0).sort((a, b) => b.amount - a.amount);
-      let fallback = null;
-      for (const n of forests) {
-        const nx = n.gx + 0.5 - 14, nz = n.gz + 0.5 - 14;
-        for (let gz = Math.max(1, n.gz - 5); gz <= Math.min(25, n.gz + 5); gz++) {
-          for (let gx = Math.max(1, n.gx - 5); gx <= Math.min(25, n.gx + 5); gx++) {
-            const cx = gx + 1 - 14, cz = gz + 1 - 14;
-            const d = Math.hypot(cx - nx, cz - nz);
-            if (d > 5.2) continue;
-            if (!free(gx, gz) || !free(gx + 1, gz) || !free(gx, gz + 1) || !free(gx + 1, gz + 1)) continue;
-            const roadCands = [[gx - 1, gz], [gx - 1, gz + 1], [gx + 2, gz], [gx + 2, gz + 1], [gx, gz - 1], [gx + 1, gz - 1], [gx, gz + 2], [gx + 1, gz + 2]].filter(([x, z]) => free(x, z));
-            if (!roadCands.length) continue;
-            const plan = { node: { id: n.id, gx: n.gx, gz: n.gz, amount: n.amount }, block: { gx, gz }, road: { gx: roadCands[0][0], gz: roadCands[0][1] }, wellOk: inWell(cx, cz), dist: Math.round(d * 100) / 100 };
-            if (plan.wellOk) return plan;
-            if (!fallback) fallback = plan;
-          }
-        }
-      }
-      return fallback;
-    });
-    if (!campPlan) {
-      check('free camp site beside a forest node found', false, 'no forest node has a free 2x2 block and road cell within reach');
-    } else {
-      await panToCell(campPlan.road.gx, campPlan.road.gz, { dist: 16, pitch: 0.84, yaw: 0.68 });
-      const rTool = await pickTool('road');
-      await clickCell(campPlan.road.gx, campPlan.road.gz, 300);
-      const sCampRoad = await snap();
-      const roadOkBuilt = rTool === 'road' && sCampRoad.buildings.some((b) => b.type === 'road' && b.gx === campPlan.road.gx && b.gz === campPlan.road.gz);
-      const campB = roadOkBuilt ? await place('lumber_camp', campPlan.block.gx, campPlan.block.gz) : null;
-      let wellFallback = null;
-      if (campB && !campPlan.wellOk) {
-        // the chosen site lies outside every well: drop a well within reach so the camp is watered
-        const wcell = await ev(([gx, gz]) => {
-          const s = window.__ember.snapshot();
-          const occ = new Set();
-          for (const b of s.buildings) for (let x = b.gx; x < b.gx + b.w; x++) for (let z = b.gz; z < b.gz + b.d; z++) occ.add(x + ',' + z);
-          const nodeSet = new Set(s.nodes.map((n) => n.gx + ',' + n.gz));
+      const nodeAt = new Map(s.nodes.map((n) => [n.gx + ',' + n.gz, n]));
+      const clear = (x, z) => x >= 1 && z >= 1 && x < 27 && z < 27 && !occ.has(x + ',' + z);
+      const free = (x, z) => clear(x, z) && !nodeAt.has(x + ',' + z);
+      let best = null;
+      for (const n of s.nodes.filter((o) => o.type === want && o.amount > 0)) {
+        for (const [ox, oz] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+          const gx = n.gx - ox, gz = n.gz - oz;
+          if (gx < 1 || gz < 1 || gx > 25 || gz > 25) continue;
+          const cells = [[gx, gz], [gx + 1, gz], [gx, gz + 1], [gx + 1, gz + 1]];
+          if (!cells.every(([x, z]) => clear(x, z))) continue;
+          if (cells.some(([x, z]) => { const o = nodeAt.get(x + ',' + z); return o && o.id !== n.id; })) continue;
+          const roadCands = [[gx - 1, gz], [gx - 1, gz + 1], [gx + 2, gz], [gx + 2, gz + 1], [gx, gz - 1], [gx + 1, gz - 1], [gx, gz + 2], [gx + 1, gz + 2]].filter(([x, z]) => free(x, z));
+          if (!roadCands.length) continue;
           const cx = gx + 1 - 14, cz = gz + 1 - 14;
-          for (let z = gz - 5; z <= gz + 6; z++) for (let x = gx - 5; x <= gx + 6; x++) {
-            if (x < 0 || z < 0 || x > 27 || z > 27) continue;
-            if (occ.has(x + ',' + z) || nodeSet.has(x + ',' + z)) continue;
-            if (Math.hypot(x + 0.5 - 14 - cx, z + 0.5 - 14 - cz) > 4.5) continue;
-            return { gx: x, gz: z };
-          }
-          return null;
-        }, [campPlan.block.gx, campPlan.block.gz]);
-        if (wcell) {
-          await pickTool('well');
-          await panToCell(wcell.gx, wcell.gz, { dist: 16, pitch: 0.84, yaw: 0.68 });
-          await clickCell(wcell.gx, wcell.gz, 320);
-          const sWell = await snap();
-          wellFallback = sWell.buildings.some((b) => b.type === 'well' && b.gx === wcell.gx && b.gz === wcell.gz) ? wcell : null;
+          const otherNear = s.nodes.some((o) => o.id !== n.id && o.type === want && Math.hypot(o.gx + 0.5 - 14 - cx, o.gz + 0.5 - 14 - cz) <= 6.9);
+          const plan = { node: { id: n.id, gx: n.gx, gz: n.gz, amount: n.amount, variant: n.variant ?? 0 }, block: { gx, gz }, road: { gx: roadCands[0][0], gz: roadCands[0][1] }, isolated: !otherNear };
+          if (plan.isolated) return plan;
+          if (!best) best = plan;
         }
       }
-      const campRun = await ev(([blockGx, blockGz]) => {
+      return best;
+    }, nodeType);
+
+    async function buildRoadAndCamp(campType, plan) {
+      await panToCell(plan.road.gx, plan.road.gz, { dist: 16, pitch: 0.84, yaw: 0.68 });
+      const rTool = await pickTool('road');
+      await clickCell(plan.road.gx, plan.road.gz, 300);
+      const sRoad = await snap();
+      const roadOkBuilt = rTool === 'road' && sRoad.buildings.some((b) => b.type === 'road' && b.gx === plan.road.gx && b.gz === plan.road.gz);
+      const built = roadOkBuilt ? await place(campType, plan.block.gx, plan.block.gz) : null;
+      return { roadOkBuilt, built };
+    }
+
+    const lumberPlan = await campPlanFor('forest');
+    let lumberRun = null;
+    if (!lumberPlan) {
+      check('free camp site covering a forest node found', false, 'no free 2x2 block covers a forest node');
+    } else {
+      const bareSpot = await ev(() => {
+        const em = window.__ember.engine;
+        const s = window.__ember.snapshot();
+        const occ = new Set();
+        for (const b of s.buildings) for (let x = b.gx; x < b.gx + b.w; x++) for (let z = b.gz; z < b.gz + b.d; z++) occ.add(x + ',' + z);
+        const nodes = new Set(s.nodes.map((n) => n.gx + ',' + n.gz));
+        for (let gz = 2; gz < 26; gz++) for (let gx = 2; gx < 26; gx++) {
+          const cells = [[gx, gz], [gx + 1, gz], [gx, gz + 1], [gx + 1, gz + 1]];
+          if (cells.some(([x, z]) => occ.has(x + ',' + z) || nodes.has(x + ',' + z))) continue;
+          const c = em.canPlace('lumber_camp', gx, gz, 0);
+          if (!c.ok && /Must be placed on forest/.test(c.reason || '')) return { gx, gz, reason: c.reason };
+        }
+        return null;
+      });
+      let bareGhost = null;
+      if (bareSpot) {
+        await pickTool('lumber_camp');
+        await panToCell(bareSpot.gx, bareSpot.gz, { dist: 16, pitch: 0.84, yaw: 0.68 });
+        await moveToFootprint(bareSpot.gx, bareSpot.gz, 2, 2);
+        await sleep(220);
+        bareGhost = await ghost();
+        await page.keyboard.press('Escape');
+        await sleep(160);
+      }
+      check('Lumber Camp tool refuses bare ground without a forest node and explains why', !!bareSpot && !!bareGhost && bareGhost.tool === 'lumber_camp' && bareGhost.valid === false && /Must be placed on forest/.test(bareGhost.reason || ''), JSON.stringify({ bareSpot, bareGhost }));
+
+      const lRoad = await buildRoadAndCamp('lumber_camp', lumberPlan);
+      lumberRun = await ev(([blockGx, blockGz, nodeId]) => {
         const e = window.__ember;
         const em = e.engine;
-        const listCamp = (sn) => sn.buildings.find((b) => b.type === 'lumber_camp' && b.gx === blockGx && b.gz === blockGz);
+        const findCamp = (sn) => sn.buildings.find((b) => b.type === 'lumber_camp' && b.gx === blockGx && b.gz === blockGz);
         const before = em.getSnapshot();
         const woodBefore = before.resources.wood || 0;
-        const forestBefore = before.nodes.filter((n) => n.type === 'forest').reduce((n, r) => n + r.amount, 0);
+        const boundBeforeNode = before.nodes.find((n) => n.id === nodeId);
+        const boundBefore = boundBeforeNode ? boundBeforeNode.amount : -1;
         for (let guard = 0; guard < 16; guard++) {
-          e.advance(2.5);
-          const c = listCamp(em.getSnapshot());
+          em.advance(2.5);
+          const c = findCamp(em.getSnapshot());
           if (c && c.cycles >= 2) break;
         }
         const after = em.getSnapshot();
-        const camp = listCamp(after);
-        const forestAfter = after.nodes.filter((n) => n.type === 'forest').reduce((n, r) => n + r.amount, 0);
+        const camp = findCamp(after);
+        const boundAfter = after.nodes.find((n) => n.id === nodeId);
         e.refresh();
+        const pr = e.probes();
         return {
           seconds: Math.round((after.time - before.time) * 100) / 100,
-          camp: camp ? { status: camp.status, cycles: camp.cycles, staff: camp.staff, roadOk: camp.roadOk, waterOk: camp.waterOk, totalProduced: camp.totalProduced, active: camp.active } : null,
-          woodBefore, woodAfter: after.resources.wood || 0, forestBefore, forestAfter,
+          camp: camp ? { id: camp.id, nodeId: camp.nodeId, status: camp.status, cycles: camp.cycles, staff: camp.staff, roadOk: camp.roadOk, waterOk: camp.waterOk, totalProduced: camp.totalProduced, active: camp.active } : null,
+          woodBefore, woodAfter: after.resources.wood || 0,
+          boundBefore, boundAfter: boundAfter ? boundAfter.amount : -1,
+          probe: camp ? pr.views[camp.id] : null,
+          groundForests: pr.nodes.types.forest || 0,
+          snapForests: after.nodes.filter((n) => n.type === 'forest').length,
         };
-      }, [campPlan.block.gx, campPlan.block.gz]);
-      check('Lumber Camp is placed from the Extraction tab, gets road + water, fells a forest node and adds wood', roadOkBuilt && !!campB && !!campRun.camp && campRun.camp.roadOk === true && campRun.camp.waterOk === true && campRun.camp.active === true && campRun.camp.cycles >= 2 && /Felling forest at \(\d+, \d+\)/.test(campRun.camp.status) && campRun.woodAfter - campRun.woodBefore === campRun.camp.totalProduced && campRun.woodAfter - campRun.woodBefore >= 4 && campRun.forestAfter === campRun.forestBefore - campRun.camp.totalProduced, JSON.stringify({ plan: campPlan, roadOkBuilt, campBuilt: !!campB, wellFallback, run: campRun }));
+      }, [lumberPlan.block.gx, lumberPlan.block.gz, lumberPlan.node.id]);
+      check('Lumber Camp is placed from the card covering a forest node, binds it, shows the tree in its corner and adds wood', lRoad.roadOkBuilt && !!lRoad.built && !!lumberRun.camp && lumberRun.camp.roadOk === true && lumberRun.camp.waterOk === true && lumberRun.camp.active === true && lumberRun.camp.nodeId === lumberPlan.node.id && lumberRun.camp.cycles >= 2 && /Felling forest at \(\d+, \d+\)/.test(lumberRun.camp.status) && lumberRun.woodAfter - lumberRun.woodBefore === lumberRun.camp.totalProduced && lumberRun.woodAfter - lumberRun.woodBefore >= 4 && lumberRun.boundBefore - lumberRun.boundAfter === lumberRun.camp.totalProduced && !!lumberRun.probe && lumberRun.probe.resource === 1 && lumberRun.groundForests === lumberRun.snapForests - 1, JSON.stringify({ plan: lumberPlan, built: !!lRoad.built, run: lumberRun }));
       await shot('desktop-19-lumber-camp.png', 350);
       await page.keyboard.press('Escape');
       await sleep(180);
+
+      if (lumberPlan.isolated) {
+        const bare = await ev(([blockGx, blockGz, nodeId]) => {
+          const e = window.__ember;
+          const em = e.engine;
+          let guard = 0;
+          while (em.nodes.some((n) => n.id === nodeId) && guard++ < 300) em.advance(0.5);
+          em.advance(0.3);
+          e.refresh();
+          const sn = em.getSnapshot();
+          const camp = sn.buildings.find((b) => b.type === 'lumber_camp' && b.gx === blockGx && b.gz === blockGz);
+          const pr = e.probes();
+          return {
+            nodeGone: !sn.nodes.some((n) => n.id === nodeId),
+            nodeId: camp ? camp.nodeId : 'missing',
+            status: camp ? camp.status : '',
+            probe: camp ? pr.views[camp.id] : null,
+            wood: sn.resources.wood || 0,
+          };
+        }, [lumberPlan.block.gx, lumberPlan.block.gz, lumberPlan.node.id]);
+        check('depleting the bound forest removes the node, strips the corner tree (bare camp) and leaves the camp waiting', bare.nodeGone && bare.nodeId === null && /Waiting for forest within 6 tiles/.test(bare.status) && !!bare.probe && bare.probe.resource === 0 && bare.wood > lumberRun.woodAfter, JSON.stringify(bare));
+        await shot('desktop-19b-lumber-camp-bare.png', 350);
+      }
+    }
+
+    // --- 13d2. Hunting Camp bound to a game pack: pen animals match species, meat produced, pen empties and refills
+    const huntPlan = await campPlanFor('game');
+    if (!huntPlan) {
+      check('free camp site covering a game pack found', false, 'no free 2x2 block covers a game node');
+    } else {
+      const hRoad = await buildRoadAndCamp('hunting_camp', huntPlan);
+      const huntRun = await ev(([blockGx, blockGz, nodeId]) => {
+        const e = window.__ember;
+        const em = e.engine;
+        const findCamp = (sn) => sn.buildings.find((b) => b.type === 'hunting_camp' && b.gx === blockGx && b.gz === blockGz);
+        const before = em.getSnapshot();
+        const meatBefore = before.resources.meat || 0;
+        const boundBeforeNode = before.nodes.find((n) => n.id === nodeId);
+        const boundBefore = boundBeforeNode ? boundBeforeNode.amount : -1;
+        for (let guard = 0; guard < 12; guard++) {
+          em.advance(2.3);
+          const c = findCamp(em.getSnapshot());
+          if (c && c.cycles >= 1) break;
+        }
+        const after = em.getSnapshot();
+        const camp = findCamp(after);
+        const boundAfter = after.nodes.find((n) => n.id === nodeId);
+        e.refresh();
+        const pr = e.probes();
+        return {
+          camp: camp ? { id: camp.id, nodeId: camp.nodeId, status: camp.status, cycles: camp.cycles, totalProduced: camp.totalProduced, recipe: camp.recipe, roadOk: camp.roadOk, waterOk: camp.waterOk } : null,
+          meatBefore, meatAfter: after.resources.meat || 0,
+          boundBefore, boundAfter: boundAfter ? boundAfter.amount : -1,
+          probe: camp ? pr.views[camp.id] : null,
+          groundGame: pr.nodes.types.game || 0,
+          snapGame: after.nodes.filter((n) => n.type === 'game').length,
+        };
+      }, [huntPlan.block.gx, huntPlan.block.gz, huntPlan.node.id]);
+      check('Hunting Camp is placed covering a game pack: the pen holds the pack animals, species matches and meat is produced', hRoad.roadOkBuilt && !!hRoad.built && !!huntRun.camp && huntRun.camp.roadOk === true && huntRun.camp.waterOk === true && huntRun.camp.nodeId === huntPlan.node.id && huntRun.camp.cycles >= 1 && huntRun.camp.recipe === 'meat' && /Hunting game at \(\d+, \d+\)/.test(huntRun.camp.status) && huntRun.camp.totalProduced >= 1 && huntRun.boundBefore - huntRun.boundAfter === huntRun.camp.totalProduced && !!huntRun.probe && huntRun.probe.resource === 1 && huntRun.probe.species === huntPlan.node.variant && huntRun.probe.animals > 0 && huntRun.probe.pen === 1 && huntRun.groundGame === huntRun.snapGame - 1, JSON.stringify({ plan: huntPlan, built: !!hRoad.built, run: huntRun }));
+      await shot('desktop-19c-hunting-camp.png', 350);
+      await page.keyboard.press('Escape');
+      await sleep(160);
+
+      const huntBare = await ev(([blockGx, blockGz, nodeId]) => {
+        const e = window.__ember;
+        const em = e.engine;
+        const findCamp = () => em.buildings.find((b) => b.type === 'hunting_camp' && b.gx === blockGx && b.gz === blockGz);
+        let guard = 0;
+        while (guard++ < 2000) {
+          const n = em.nodes.find((o) => o.id === nodeId);
+          if (!n || n.amount <= 0) break;
+          em.advance(0.1);
+        }
+        em.advance(0.15);
+        e.refresh();
+        const c0 = findCamp();
+        const pr0 = e.probes();
+        const emptyProbe = c0 ? pr0.views[c0.id] : null;
+        const emptyStatus = c0 ? c0.status : '';
+        const boundAtZero = em.nodes.some((o) => o.id === nodeId && o.amount === 0);
+        guard = 0;
+        while (guard++ < 400) {
+          const n = em.nodes.find((o) => o.id === nodeId);
+          if (n && n.amount > 0) break;
+          em.advance(0.1);
+        }
+        e.refresh();
+        const c1 = findCamp();
+        const pr1 = e.probes();
+        const fullProbe = c1 ? pr1.views[c1.id] : null;
+        return { emptyStatus, boundAtZero, emptyProbe, fullProbe, nodeIdAfter: c1 ? c1.nodeId : 'missing', meat: e.snapshot().resources.meat || 0 };
+      }, [huntPlan.block.gx, huntPlan.block.gz, huntPlan.node.id]);
+      check('hunting the pack empty empties the pen (resource 0, animals 0) while bound, then the pack regrows and the animals return', /Waiting for the game pack to regrow/.test(huntBare.emptyStatus) && huntBare.boundAtZero && !!huntBare.emptyProbe && huntBare.emptyProbe.resource === 0 && huntBare.emptyProbe.animals === 0 && !!huntBare.fullProbe && huntBare.fullProbe.resource === 1 && huntBare.fullProbe.animals > 0 && huntBare.fullProbe.species === huntPlan.node.variant && huntBare.nodeIdAfter === huntPlan.node.id, JSON.stringify(huntBare));
+      await shot('desktop-19d-hunting-camp-regrown.png', 350);
     }
 
     // --- 13e. Manor House monument: influence radius, inspector and growth ring
@@ -1597,7 +1737,7 @@ async function runDesktop() {
     const tParcel = await toasts();
     const northCard = await ev(() => { const c = document.querySelector("#dock-cards [data-parcel='north']"); return { built: c.classList.contains('is-built'), cost: (c.querySelector('.card-cost')?.textContent ?? '').replace(/\s+/g, ' ').trim(), disabled: !!c.disabled }; });
     await shot('desktop-21-land-parcels.png', 0);
-    check('clicking North Ridge charges 110 coins, unlocks 4 nodes, lifts a locked rim band and marks the card surveyed', sParcel.coins === beforeParcel.coins - 110 && sParcel.parcels.north === true && sParcel.parcels.east === false && sParcel.nodes.length === beforeParcel.nodes.length + 4 && prParcel.nodes.count === sParcel.nodes.length && prParcel.nodes.visuals === sParcel.nodes.length && prParcel.territory.parcels.north === true && prParcel.territory.lockedBands === prBeforeParcel.territory.lockedBands - 1 && northCard.built === true && /Surveyed/.test(northCard.cost) && tParcel.some((t) => /North Ridge surveyed/.test(t.text)), JSON.stringify({ coins: [beforeParcel.coins, sParcel.coins], nodes: [beforeParcel.nodes.length, sParcel.nodes.length], locked: [prBeforeParcel.territory.lockedBands, prParcel.territory.lockedBands], card: northCard, toasts: tParcel.map((t) => t.text) }));
+    check('clicking North Ridge charges 110 coins, unlocks 4 nodes, lifts a locked rim band and marks the card surveyed', sParcel.coins === beforeParcel.coins - 110 && sParcel.parcels.north === true && sParcel.parcels.east === false && sParcel.nodes.length === beforeParcel.nodes.length + 4 && prParcel.nodes.count === sParcel.nodes.filter((n) => !sParcel.buildings.some((b) => b.nodeId === n.id)).length && prParcel.nodes.visuals === prParcel.nodes.count && prParcel.territory.parcels.north === true && prParcel.territory.lockedBands === prBeforeParcel.territory.lockedBands - 1 && northCard.built === true && /Surveyed/.test(northCard.cost) && tParcel.some((t) => /North Ridge surveyed/.test(t.text)), JSON.stringify({ coins: [beforeParcel.coins, sParcel.coins], nodes: [beforeParcel.nodes.length, sParcel.nodes.length], locked: [prBeforeParcel.territory.lockedBands, prParcel.territory.lockedBands], card: northCard, toasts: tParcel.map((t) => t.text) }));
     // a road on the surveyed north rim is allowed; the still-locked east rim refuses with a survey prompt
     const rimRoadTool = await pickTool('road');
     const panLocked = await panToCell(28, 10, { dist: 20, pitch: 0.84, yaw: 0.68 });
@@ -1627,7 +1767,65 @@ async function runDesktop() {
     await sleep(1400);
   }
 
+  // ============================================================ 14. save / Continue round-trip in the browser
+  {
+    await page.locator('.speed-btn[data-speed="0"]').click();
+    await sleep(280);
+    await page.keyboard.press('Escape');
+    await sleep(200);
+    const beforeReload = await ev(() => {
+      const ok = window.__ember.saveNow();
+      const snap = JSON.parse(JSON.stringify(window.__ember.snapshot()));
+      const meta = window.__ember.saveMeta();
+      return {
+        ok,
+        coins: snap.coins,
+        buildings: snap.buildings.length,
+        nodes: snap.nodes.map((n) => n.id).sort(),
+        time: snap.time,
+        grid: snap.grid,
+        huntId: snap.buildings.find((b) => b.type === 'hunting_camp')?.id || null,
+        huntNode: snap.buildings.find((b) => b.type === 'hunting_camp')?.nodeId || null,
+        lumberNode: snap.buildings.find((b) => b.type === 'lumber_camp')?.nodeId || null,
+        meta,
+      };
+    });
+    await page.reload({ waitUntil: 'load', timeout: 60000 });
+    await page.waitForFunction(() => window.__ember && window.__ember.ready === true, null, { timeout: 120000 });
+    await page.waitForFunction(() => !document.getElementById('boot'), null, { timeout: 30000 });
+    await sleep(700);
+    const menuAgain = await ev(() => ({
+      startHidden: document.getElementById('start-menu').hidden,
+      continueHidden: document.getElementById('btn-continue').hidden,
+      continueText: (document.getElementById('btn-continue').textContent || '').replace(/\s+/g, ' ').trim(),
+      meta: window.__ember.saveMeta(),
+      grid: window.__ember.snapshot().grid,
+    }));
+    check('after a reload the start menu shows ⏩ Continue with the saved town summary (day, buildings, grid)', beforeReload.ok === true && !menuAgain.startHidden && menuAgain.continueHidden === false && /Continue/.test(menuAgain.continueText) && /Day\s+\d+/.test(menuAgain.continueText) && menuAgain.continueText.includes(beforeReload.meta.buildings + ' buildings') && menuAgain.continueText.includes(beforeReload.grid + '×' + beforeReload.grid) && menuAgain.grid === 28 && !!menuAgain.meta && menuAgain.meta.grid === beforeReload.grid && menuAgain.meta.buildings === beforeReload.meta.buildings, JSON.stringify({ before: beforeReload.meta, menuAgain }));
+    await shot('desktop-23-continue-button.png', 250);
+    await page.locator('#btn-continue').click();
+    await sleep(900);
+    const afterContinue = await ev(() => {
+      const snap = JSON.parse(JSON.stringify(window.__ember.snapshot()));
+      return {
+        startHidden: document.getElementById('start-menu').hidden,
+        menuOpen: window.__ember.settings().menuOpen,
+        coins: snap.coins,
+        buildings: snap.buildings.length,
+        nodes: snap.nodes.map((n) => n.id).sort(),
+        grid: snap.grid,
+        huntId: snap.buildings.find((b) => b.type === 'hunting_camp')?.id || null,
+        huntNode: snap.buildings.find((b) => b.type === 'hunting_camp')?.nodeId || null,
+        lumberNode: snap.buildings.find((b) => b.type === 'lumber_camp')?.nodeId || null,
+        time: snap.time,
+      };
+    });
+    const sameNodes = afterContinue.nodes.join('|') === beforeReload.nodes.join('|');
+    check('Continue resumes the saved town (grid, node list, buildings, camp bindings, coins) and closes the start menu', afterContinue.startHidden === true && afterContinue.menuOpen === false && afterContinue.grid === beforeReload.grid && sameNodes && afterContinue.buildings >= beforeReload.buildings && Math.abs(afterContinue.coins - beforeReload.coins) < 60 && afterContinue.huntId === beforeReload.huntId && afterContinue.huntNode === beforeReload.huntNode && afterContinue.lumberNode === beforeReload.lumberNode && afterContinue.time >= beforeReload.time, JSON.stringify({ before: { coins: beforeReload.coins, buildings: beforeReload.buildings, grid: beforeReload.grid, huntNode: beforeReload.huntNode, lumberNode: beforeReload.lumberNode, time: beforeReload.time }, after: afterContinue, sameNodes }));
+  }
+
   check('no browser console errors during desktop playtest', report.consoleErrors.length === 0, report.consoleErrors.slice(0, 3).join(' | '));
+
   check('no uncaught page errors during desktop playtest', report.pageErrors.length === 0, report.pageErrors.slice(0, 2).join(' | '));
   await ctx.close();
 }

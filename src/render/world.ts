@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import {
-  GRID, HALF_GRID, MANOR_RADIUS, PARCEL_ORDER, WELL_RADIUS, ZONE_DEFS, isRoadType, parcelCell,
+  BUILDING_DEFS, GRID, HALF_GRID, MANOR_RADIUS, PARCEL_ORDER, WELL_RADIUS, ZONE_DEFS, isRoadType, parcelCell,
 } from '../sim/config';
 import { shadowMapSize, type GraphicsSettings, type ToneMappingMode } from '../settings';
 import { centerOfBuilding } from '../sim/engine';
@@ -53,6 +53,8 @@ interface BuildingView {
   model: ModelHandle;
   /** Shape variant the model was built for (-1 for non-road buildings). */
   variant: number;
+  /** Camp resource decoration the model was built for ('0' bare, '1:species' decorated); '' for non-camps. */
+  campSig: string;
 }
 
 export class GameWorld {
@@ -73,7 +75,8 @@ export class GameWorld {
   private readonly ghostLayer = new THREE.Group();
   private readonly overlayLayer = new THREE.Group();
   private readonly views = new Map<string, BuildingView>();
-  private readonly nodeViews = new Map<string, { type: ResourceNode['type']; root: THREE.Group; model: NodeModelHandle; node: ResourceNode }>();
+  private readonly nodeViews = new Map<string, { type: ResourceNode['type']; variant: number; root: THREE.Group; model: NodeModelHandle; node: ResourceNode }>();
+  private nodesById = new Map<string, ResourceNode>();
   private buildingMap = new Map<string, Building>();
   private roadSig = '';
   private roadSet = new Set<string>();
@@ -122,9 +125,9 @@ export class GameWorld {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.06;
 
-    const cam = new THREE.PerspectiveCamera(36, 16 / 10, 0.5, 180);
+    const cam = new THREE.PerspectiveCamera(36, 16 / 10, 0.5, 420);
     this.cam = new MapCamera(cam);
-    this.ambient = createAmbient(this.scene, this.renderer);
+    this.ambient = createAmbient(this.scene, this.renderer, GRID);
 
     this.scene.add(this.traffic.group);
     this.scene.add(this.zonesRoot);
@@ -197,6 +200,37 @@ export class GameWorld {
     this.resize();
   }
 
+  /** Rebuild map-scale scenery and drop every cached view after the grid size changes (new game / continue). */
+  resetForMap(): void {
+    for (const v of this.views.values()) {
+      this.buildingsRoot.remove(v.root);
+      v.model.dispose?.();
+    }
+    this.views.clear();
+    for (const v of this.nodeViews.values()) this.nodesRoot.remove(v.root);
+    this.nodeViews.clear();
+    this.nodesById.clear();
+    this.buildingMap.clear();
+    this.connectors.clear();
+    this.connectorSig = '';
+    this.connectorCount = 0;
+    this.traffic.sync([]);
+    this.villagers.sync([], []);
+    this.roadSig = '';
+    this.roadSet.clear();
+    this.zoneSig = '';
+    this.zonesRoot.clear();
+    this.zoneMeshes = 0;
+    this.zoneCellsCount = 0;
+    this.territorySig = '';
+    this.frontierRoot.clear();
+    this.lockedBands = 0;
+    this.setSelection(null);
+    this.setGhostTool(null);
+    this.ambient.setGridSize(GRID);
+    this.cam.setBounds(GRID / 2);
+  }
+
   /** Unmasked WebGL renderer string (or a safe fallback) for the GPU detection button. */
   getGpuInfo(): string {
     try {
@@ -243,6 +277,7 @@ export class GameWorld {
   sync(buildings: Building[], villagers: Villager[] = []): void {
     this.roadSet = new Set<string>();
     for (const b of buildings) if (isRoadType(b.type)) this.roadSet.add(b.gx + ',' + b.gz);
+    this.buildingMap = new Map(buildings.map((b) => [b.id, b]));
     const alive = new Set<string>();
     for (const b of buildings) {
       alive.add(b.id);
@@ -255,7 +290,7 @@ export class GameWorld {
         this.views.delete(id);
       }
     }
-    this.buildingMap = new Map(buildings.map((b) => [b.id, b]));
+    this.syncCampViews();
 
     const roads = buildings.filter((b) => isRoadType(b.type)).map((b) => b.type + ':' + b.gx + ',' + b.gz).join('|');
     if (roads !== this.roadSig) {
@@ -304,7 +339,8 @@ export class GameWorld {
   private addView(b: Building): void {
     const isRoad = isRoadType(b.type);
     const variant = isRoad ? this.roadMaskAt(b.gx, b.gz) : -1;
-    const model = createBuildingModel(b.type, this.seedFor(b), variant);
+    const campSig = this.campSigFor(b);
+    const model = createBuildingModel(b.type, this.seedFor(b), variant, this.campOptsFor(campSig));
     const root = new THREE.Group();
     const c = centerOfBuilding(b);
     root.position.set(c.x, 0.02, c.z);
@@ -313,7 +349,37 @@ export class GameWorld {
     root.add(model.group);
     root.userData.buildingId = b.id;
     this.buildingsRoot.add(root);
-    this.views.set(b.id, { id: b.id, type: b.type, root, model, variant });
+    this.views.set(b.id, { id: b.id, type: b.type, root, model, variant, campSig });
+  }
+
+  /** Decoration signature of a camp from its bound node: '0' = bare base model, '1:<species>' = corner resource shown. */
+  private campSigFor(b: Building): string {
+    if (!BUILDING_DEFS[b.type].needsNode) return '';
+    const n = b.nodeId ? this.nodesById.get(b.nodeId) : undefined;
+    if (!n || n.amount <= 0) return '0';
+    return '1:' + (n.type === 'game' ? (n.variant ?? 0) : 0);
+  }
+
+  private campOptsFor(sig: string): { hasResource: boolean; species: number } {
+    if (sig === '' ) return { hasResource: true, species: 0 };
+    if (sig === '0') return { hasResource: false, species: 0 };
+    return { hasResource: true, species: Number(sig.slice(2)) || 0 };
+  }
+
+  /** Rebuild camp models whose bound-node decoration changed (depleted / regrown / species). */
+  private syncCampViews(): void {
+    for (const [id, v] of this.views) {
+      const b = this.buildingMap.get(id);
+      if (!b || !BUILDING_DEFS[b.type].needsNode) continue;
+      const sig = this.campSigFor(b);
+      if (sig === v.campSig) continue;
+      const model = createBuildingModel(v.type, this.seedFor(b), -1, this.campOptsFor(sig));
+      v.root.remove(v.model.group);
+      v.model.dispose?.();
+      v.root.add(model.group);
+      v.model = model;
+      v.campSig = sig;
+    }
   }
 
   updateBuildingState(): void {
@@ -328,28 +394,35 @@ export class GameWorld {
 
   /** Create / remove node visuals so they match the engine's node list (nodes are 1-tile decorations, not in views). */
   syncNodes(nodes: ResourceNode[]): void {
-    const live = new Map(nodes.map((n) => [n.id, n]));
+    this.nodesById = new Map(nodes.map((n) => [n.id, n]));
+    // nodes harvested by a camp are shown on the camp model's corner instead of on the ground
+    const bound = new Set<string>();
+    for (const b of this.buildingMap.values()) if (b.nodeId) bound.add(b.nodeId);
+    const live = new Map(nodes.filter((n) => !bound.has(n.id)).map((n) => [n.id, n]));
     for (const [id, v] of [...this.nodeViews]) {
       const n = live.get(id);
-      if (!n || n.gx !== v.node.gx || n.gz !== v.node.gz || n.type !== v.node.type) {
+      const variant = n ? (n.variant ?? 0) : 0;
+      if (!n || n.gx !== v.node.gx || n.gz !== v.node.gz || n.type !== v.node.type || variant !== v.variant) {
         this.nodesRoot.remove(v.root);
         this.nodeViews.delete(id);
       }
     }
-    for (const n of nodes) {
+    for (const n of live.values()) {
       const existing = this.nodeViews.get(n.id);
       if (existing) {
         existing.node = n;
         continue;
       }
-      const model = createNodeModel(n.type, this.seedForNode(n));
+      const variant = n.variant ?? 0;
+      const model = createNodeModel(n.type, this.seedForNode(n), variant);
       const root = new THREE.Group();
       root.position.set(n.gx + 0.5 - HALF_GRID, 0.02, n.gz + 0.5 - HALF_GRID);
       root.add(model.group);
       root.userData.nodeId = n.id;
       this.nodesRoot.add(root);
-      this.nodeViews.set(n.id, { type: n.type, root, model, node: n });
+      this.nodeViews.set(n.id, { type: n.type, variant, root, model, node: n });
     }
+    this.syncCampViews();
   }
 
   /** Render painted zone cells as translucent coloured quads on the ground. */

@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { TownEngine, centerOfBuilding } from '../src/sim/engine';
 import {
-  BUILDING_DEFS, BUILD_ORDER, CAMP_RADIUS, CAMP_ZONE_RADIUS, CATEGORIES, GRID, HALF_GRID, MANOR_RADIUS,
-  NODE_DEFS, NODE_SCATTER, PARCEL_DEFS, START_COINS, ZONE_ORDER,
+  BUILDING_DEFS, BUILD_ORDER, CAMP_RADIUS, CATEGORIES, GRID, HALF_GRID, MANOR_RADIUS, MAP_SIZES, MAP_SIZE_ORDER,
+  NODE_DEFS, NODE_ORDER, NODE_RESPAWN_CAP_MULT, NODE_RESPAWN_SECONDS, NODE_SCATTER, PARCEL_DEFS, START_COINS, ZONE_ORDER,
 } from '../src/sim/config';
-import type { BuildingType, NodeType, Rot, ZoneType } from '../src/sim/types';
+import type { BuildingType, NodeType, ResourceNode, Rot, ZoneType } from '../src/sim/types';
+import { mapSizeOfGrid } from '../src/save';
 
 function place(engine: TownEngine, type: BuildingType, gx: number, gz: number, rot: Rot = 0) {
   const r = engine.place(type, gx, gz, rot);
@@ -14,10 +15,6 @@ function place(engine: TownEngine, type: BuildingType, gx: number, gz: number, r
 
 function grant(engine: TownEngine, coins: number): void {
   (engine as unknown as { state: { coins: number } }).state.coins += coins;
-}
-
-function nodeDist(engine: TownEngine, n: { gx: number; gz: number }, c: { x: number; z: number }): number {
-  return Math.hypot(n.gx + 0.5 - HALF_GRID - c.x, n.gz + 0.5 - HALF_GRID - c.z);
 }
 
 function roadAdjacent(e: TownEngine, gx: number, gz: number, w: number, d: number): boolean {
@@ -30,28 +27,70 @@ function roadAdjacent(e: TownEngine, gx: number, gz: number, w: number, d: numbe
   return false;
 }
 
-/** Deterministically search free, road-adjacent 2x2 blocks for one with a node of the type in [minD, maxD]. */
-function findCampSetup(e: TownEngine, campType: BuildingType, nodeType: NodeType, minD = 0, maxD = CAMP_ZONE_RADIUS) {
+const ROAD_SPOTS = (gx: number, gz: number): Array<[number, number]> => [
+  [gx, gz - 1], [gx + 1, gz - 1], [gx - 1, gz], [gx + 2, gz], [gx, gz + 2], [gx + 1, gz + 2],
+];
+
+/** Camps only work beside a road: add a road tile next to the footprint when none touches it yet. */
+function ensureRoad(e: TownEngine, gx: number, gz: number): void {
+  if (roadAdjacent(e, gx, gz, 2, 2)) return;
+  for (const [x, z] of ROAD_SPOTS(gx, gz)) {
+    if (e.canPlace('road', x, z, 0).ok) {
+      place(e, 'road', x, z);
+      return;
+    }
+  }
+  throw new Error('no road spot beside the camp at ' + gx + ',' + gz);
+}
+
+function placeCamp(e: TownEngine, type: BuildingType, gx: number, gz: number) {
+  ensureRoad(e, gx, gz);
+  return place(e, type, gx, gz);
+}
+
+function findCampSpot(e: TownEngine, campType: BuildingType, nodeType: NodeType, nodeId?: string) {
   for (let gz = 0; gz < GRID - 1; gz++) {
     for (let gx = 0; gx < GRID - 1; gx++) {
       if (!e.canPlace(campType, gx, gz, 0).ok) continue;
-      if (!roadAdjacent(e, gx, gz, 2, 2)) continue;
-      const c = centerOfBuilding({ gx, gz, w: 2, d: 2 });
-      for (const n of e.nodes) {
-        if (n.type !== nodeType) continue;
-        const d = nodeDist(e, n, c);
-        if (d > minD && d <= maxD) return { gx, gz, node: n, center: c, dist: d };
-      }
+      if (!roadAdjacent(e, gx, gz, 2, 2) && !ROAD_SPOTS(gx, gz).some(([x, z]) => e.canPlace('road', x, z, 0).ok)) continue;
+      const node = e.nodes.find((n) => n.type === nodeType
+        && n.gx >= gx && n.gx < gx + 2 && n.gz >= gz && n.gz < gz + 2
+        && (!nodeId || n.id === nodeId));
+      if (node) return { gx, gz, node };
     }
   }
   return null;
+}
+
+/** Reach the private engine internals needed to stage deterministic node layouts. */
+function engineState(e: TownEngine) {
+  return (e as unknown as {
+    state: { nodes: ResourceNode[] };
+    addNode(t: NodeType, gx: number, gz: number): ResourceNode;
+  });
+}
+
+/** A free cell near the camp footprint (not under the camp and not on another node). */
+function freeNear(e: TownEngine, gx: number, gz: number, maxDist: number): { x: number; z: number } {
+  const c = centerOfBuilding({ gx, gz, w: 2, d: 2 });
+  for (let z = gz - maxDist; z <= gz + 1 + maxDist; z++) {
+    for (let x = gx - maxDist; x <= gx + 1 + maxDist; x++) {
+      if (x >= gx && x <= gx + 1 && z >= gz && z <= gz + 1) continue;
+      if (x < 0 || z < 0 || x >= GRID || z >= GRID) continue;
+      if (e.getBuildingAt(x, z)) continue;
+      if (e.nodes.some((n) => n.gx === x && n.gz === z)) continue;
+      const d = Math.hypot(x + 0.5 - HALF_GRID - c.x, z + 0.5 - HALF_GRID - c.z);
+      if (d <= maxDist) return { x, z };
+    }
+  }
+  throw new Error('no free cell near camp');
 }
 
 describe('resource nodes and zones', () => {
   it('scatters deterministic nodes on free land and clears them when built over', () => {
     const a = new TownEngine();
     const b = new TownEngine();
-    expect(a.nodes.length).toBe(NODE_SCATTER.forest + NODE_SCATTER.stone + NODE_SCATTER.berries + NODE_SCATTER.fish);
+    expect(a.nodes.length).toBe(Object.values(TownEngine.scatterCounts(GRID)).reduce((x, y) => x + y, 0));
     const sig = (e: TownEngine) => e.nodes.map((n) => n.type + '@' + n.gx + ',' + n.gz).join('|');
     expect(sig(a)).toBe(sig(b));
     for (const t of Object.keys(NODE_SCATTER) as NodeType[]) {
@@ -238,174 +277,202 @@ describe('paved roads', () => {
 });
 
 describe('extraction camps and resource nodes', () => {
-  it('lumber camp fells forest for wood and prefers a woodcutting zone up to 12 tiles away', () => {
+  it('requires a camp to cover a matching node and binds it to that node only', () => {
     const e = new TownEngine();
-    const setup = findCampSetup(e, 'lumber_camp', 'forest', CAMP_RADIUS, CAMP_ZONE_RADIUS);
-    expect(setup, 'a road-side camp spot with a forest node 6-12 tiles away').toBeTruthy();
-    const camp = place(e, 'lumber_camp', setup!.gx, setup!.gz);
-    e.advance(0.1);
-    expect(camp.roadOk).toBe(true);
-    expect(camp.waterOk).toBe(true);
-    // out of reach: the far node is neither within 6 tiles nor zoned
-    expect(e.paintZone('woodcutting', setup!.node.gx, setup!.node.gz).ok).toBe(true);
-    e.advance(0.1);
-    expect(camp.status).toContain('Felling forest at (' + setup!.node.gx + ', ' + setup!.node.gz + ')');
+    grant(e, 2000);
+    let rejected: string | null = null;
+    for (let gz = 0; gz < GRID - 1 && !rejected; gz++) {
+      for (let gx = 0; gx < GRID - 1 && !rejected; gx++) {
+        const cells = [[gx, gz], [gx + 1, gz], [gx, gz + 1], [gx + 1, gz + 1]];
+        if (cells.some(([x, z]) => e.getBuildingAt(x, z))) continue;
+        const hasForest = e.nodes.some((n) => n.type === 'forest' && n.gx >= gx && n.gx < gx + 2 && n.gz >= gz && n.gz < gz + 2);
+        if (hasForest) continue;
+        const r = e.canPlace('lumber_camp', gx, gz, 0);
+        if (!r.ok && (r.reason ?? '').indexOf('Must be placed on forest') >= 0) rejected = r.reason!;
+      }
+    }
+    expect(rejected, 'a camp on bare ground without a forest node').toBeTruthy();
+
+    const spot = findCampSpot(e, 'lumber_camp', 'forest');
+    expect(spot, 'a free 2x2 block covering a forest node').toBeTruthy();
+    const camp = placeCamp(e, 'lumber_camp', spot!.gx, spot!.gz);
+    expect(camp.nodeId).toBe(spot!.node.id);
+    // the bound forest stays in the world: the renderer draws it in the camp's corner
+    expect(e.nodes.some((n) => n.id === spot!.node.id)).toBe(true);
+    e.advance(0.2);
+    expect(camp.status).toContain('Felling forest at (' + spot!.node.gx + ', ' + spot!.node.gz + ')');
     expect(camp.recipe).toBe('wood');
     const wood0 = e.getSnapshot().resources.wood;
-    const amt0 = setup!.node.amount;
-    e.advance(5.3);
-    const snap = e.getSnapshot();
-    expect(snap.resources.wood).toBe(wood0 + NODE_DEFS.forest.yield);
-    expect(camp.cycles).toBeGreaterThanOrEqual(1);
-    expect(camp.totalProduced).toBeGreaterThanOrEqual(NODE_DEFS.forest.yield);
-    // either the zoned node (preferred) or the same node was felled
-    const felled = setup!.node.amount < amt0;
-    expect(felled).toBe(true);
-  });
-
-  it('lumber camp is idle when no forest is within 6 tiles and no woodcutting zone is in range', () => {
-    const e = new TownEngine();
-    // build a road stub far from every forest node, then place a camp beside it
-    const noForest = { ...e };
-    void noForest;
-    let spot: { gx: number; gz: number } | null = null;
-    for (let gz = 2; gz < GRID - 3 && !spot; gz++) {
-      for (let gx = 2; gx < GRID - 3 && !spot; gx++) {
-        // free 2x2 with a free road cell above it
-        const cells = [[gx, gz], [gx + 1, gz], [gx, gz + 1], [gx + 1, gz + 1], [gx, gz - 1]];
-        if (!cells.every(([x, z]) => e.canPlace('road', x, z, 0).ok)) continue;
-        if (!e.canPlace('lumber_camp', gx, gz, 0).ok) continue;
-        const c = centerOfBuilding({ gx, gz, w: 2, d: 2 });
-        const near = e.nodes.some((n) => n.type === 'forest' && nodeDist(e, n, c) <= CAMP_RADIUS + 0.5);
-        if (near) continue;
-        place(e, 'road', gx, gz - 1);
-        spot = { gx, gz };
-      }
-    }
-    expect(spot, 'a free 2x2 spot far from forests').toBeTruthy();
-    const camp = place(e, 'lumber_camp', spot!.gx, spot!.gz);
-    e.advance(6);
-    expect(camp.cycles).toBe(0);
-    expect(e.getSnapshot().resources.wood).toBe(0);
-    expect(camp.status).toContain('Waiting for forest');
-  });
-
-  it('stonecutter camp quarries stone outcrops and removes them when depleted', () => {
-    const e = new TownEngine();
-    let setup = findCampSetup(e, 'stonecutter_camp', 'stone', 0, CAMP_RADIUS);
-    if (!setup) {
-      // build a road stub beside a 2x2 block near a stone node when no starter road is close enough
-      for (const n of e.nodes.filter((o) => o.type === 'stone')) {
-        for (let gz = 0; gz < GRID - 1 && !setup; gz++) {
-          for (let gx = 0; gx < GRID - 1 && !setup; gx++) {
-            if (!e.canPlace('stonecutter_camp', gx, gz, 0).ok) continue;
-            const c = centerOfBuilding({ gx, gz, w: 2, d: 2 });
-            if (nodeDist(e, n, c) > CAMP_RADIUS - 0.5) continue;
-            const roadSpots = [[gx, gz - 1], [gx + 1, gz - 1], [gx - 1, gz], [gx + 2, gz], [gx, gz + 2], [gx + 1, gz + 2]];
-            const rs = roadSpots.find(([x, z]) => e.canPlace('road', x, z, 0).ok);
-            if (!rs) continue;
-            place(e, 'road', rs[0], rs[1]);
-            setup = { gx, gz, node: n, center: c, dist: nodeDist(e, n, c) };
-          }
-        }
-        if (setup) break;
-      }
-    }
-    expect(setup, 'a camp spot beside a stone node').toBeTruthy();
-    const camp = place(e, 'stonecutter_camp', setup!.gx, setup!.gz);
-    e.advance(6.3);
-    expect(camp.cycles).toBeGreaterThanOrEqual(1);
-    expect(e.getSnapshot().resources.stone).toBeGreaterThanOrEqual(NODE_DEFS.stone.yield);
-    // quarry the node dry
-    const nodeId = setup!.node.id;
-    const before = e.getSnapshot().resources.stone;
-    for (let i = 0; i < 30 && e.nodes.some((n) => n.id === nodeId); i++) {
-      e.advance(6.1);
-    }
-    expect(e.nodes.some((n) => n.id === nodeId)).toBe(false);
-    expect(e.getSnapshot().resources.stone).toBeGreaterThan(before);
-    e.advance(0.5);
-    if (!e.nodes.some((n) => n.type === 'stone' && nodeDist(e, n, setup!.center) <= CAMP_RADIUS)) {
-      expect(camp.status).toContain('Waiting for a stone outcrop');
-    }
-  });
-
-  it('forester camp plants forest nodes inside a reforestation zone up to 12 tiles away', () => {
-    const e = new TownEngine();
-    const spot = findCampSetup(e, 'forester_camp', 'forest', 0, 1);
-    void spot;
-    // find any free road-side 2x2 block
-    let block: { gx: number; gz: number } | null = null;
-    for (let gz = 0; gz < GRID - 1 && !block; gz++) {
-      for (let gx = 0; gx < GRID - 1 && !block; gx++) {
-        if (e.canPlace('forester_camp', gx, gz, 0).ok && roadAdjacent(e, gx, gz, 2, 2)) block = { gx, gz };
-      }
-    }
-    expect(block, 'free road-side block for the forester').toBeTruthy();
-    const camp = place(e, 'forester_camp', block!.gx, block!.gz);
-    const c = centerOfBuilding(camp);
-    // two free cells between 5 and 11 tiles away from the camp
-    const targets: Array<{ x: number; z: number }> = [];
-    for (let z = 0; z < GRID && targets.length < 2; z++) {
-      for (let x = 0; x < GRID && targets.length < 2; x++) {
-        if (e.getBuildingAt(x, z)) continue;
-        if (e.nodes.some((n) => n.gx === x && n.gz === z)) continue;
-        const d = Math.hypot(x + 0.5 - HALF_GRID - c.x, z + 0.5 - HALF_GRID - c.z);
-        if (d > 5 && d <= 11) targets.push({ x, z });
-      }
-    }
-    expect(targets).toHaveLength(2);
-    for (const t of targets) expect(e.paintZone('reforestation', t.x, t.z).ok).toBe(true);
-    const forest0 = e.nodes.filter((n) => n.type === 'forest').length;
-    e.advance(0.2);
-    expect(camp.status).toContain('Planting saplings in the reforestation zone');
-    e.advance(5.2);
-    expect(e.nodes.filter((n) => n.type === 'forest')).toHaveLength(forest0 + 1);
-    const atTarget = (t: { x: number; z: number }) => e.nodes.find((n) => n.type === 'forest' && n.gx === t.x && n.gz === t.z);
-    const plantedA = targets.map(atTarget).filter(Boolean);
-    expect(plantedA).toHaveLength(1);
-    expect(plantedA[0]!.amount).toBe(NODE_DEFS.forest.amount);
+    const amt0 = spot!.node.amount;
     e.advance(5.1);
-    expect(e.nodes.filter((n) => n.type === 'forest')).toHaveLength(forest0 + 2);
-    expect(targets.map(atTarget).filter(Boolean)).toHaveLength(2);
-    expect(camp.cycles).toBeGreaterThanOrEqual(2);
+    expect(e.getSnapshot().resources.wood).toBe(wood0 + NODE_DEFS.forest.yield);
+    expect(spot!.node.amount).toBe(amt0 - NODE_DEFS.forest.yield);
+    expect(camp.cycles).toBeGreaterThanOrEqual(1);
   });
 
-  it('gathering hut picks berries and bushes regrow over time', () => {
+  it('lumber camp loses its tree when the forest is depleted, waits, then re-binds to a nearby forest', () => {
     const e = new TownEngine();
-    const setup = findCampSetup(e, 'gathering_hut', 'berries');
-    expect(setup, 'a berry bush within 12 tiles of a road-side block').toBeTruthy();
-    e.paintZone('foraging', setup!.node.gx, setup!.node.gz);
-    const hut = place(e, 'gathering_hut', setup!.gx, setup!.gz);
+    grant(e, 2000);
+    const spot = findCampSpot(e, 'lumber_camp', 'forest');
+    expect(spot).toBeTruthy();
+    const st = engineState(e);
+    // keep only this forest so the camp has nothing to re-bind to at first
+    st.state.nodes = st.state.nodes.filter((n) => n.type !== 'forest' || n.id === spot!.node.id);
+    const camp = placeCamp(e, 'lumber_camp', spot!.gx, spot!.gz);
+    let guard = 0;
+    while (e.nodes.some((n) => n.id === spot!.node.id) && guard++ < 3000) e.advance(0.1);
+    expect(e.nodes.some((n) => n.id === spot!.node.id)).toBe(false);
+    expect(camp.nodeId).toBeNull();
     e.advance(0.2);
-    expect(hut.status).toContain('Picking berries at (' + setup!.node.gx + ', ' + setup!.node.gz + ')');
-    const b0 = setup!.node.amount;
-    e.advance(4.3);
+    expect(camp.status).toContain('Waiting for forest within ' + CAMP_RADIUS + ' tiles');
+    expect(camp.recipe).toBe('');
+    // a new forest appears within reach: the idle camp binds to it and fells it
+    const cell = freeNear(e, spot!.gx, spot!.gz, 4);
+    const fresh = st.addNode('forest', cell.x, cell.z);
+    e.advance(0.2);
+    expect(camp.nodeId).toBe(fresh.id);
+    expect(camp.status).toContain('Felling forest at (' + cell.x + ', ' + cell.z + ')');
+  });
+
+  it('stonecutter camp quarries its bound stone node and goes bare when the outcrop is spent', () => {
+    const e = new TownEngine();
+    grant(e, 2000);
+    const spot = findCampSpot(e, 'stonecutter_camp', 'stone');
+    expect(spot).toBeTruthy();
+    const st = engineState(e);
+    st.state.nodes = st.state.nodes.filter((n) => n.type !== 'stone' || n.id === spot!.node.id);
+    const camp = placeCamp(e, 'stonecutter_camp', spot!.gx, spot!.gz);
+    e.advance(0.2);
+    expect(camp.status).toContain('Quarrying stone at (' + spot!.node.gx + ', ' + spot!.node.gz + ')');
+    expect(camp.recipe).toBe('stone');
+    const stone0 = e.getSnapshot().resources.stone;
+    e.advance(6.1);
+    expect(e.getSnapshot().resources.stone).toBe(stone0 + NODE_DEFS.stone.yield);
+    let guard = 0;
+    while (e.nodes.some((n) => n.id === spot!.node.id) && guard++ < 3000) e.advance(0.2);
+    expect(e.nodes.some((n) => n.id === spot!.node.id)).toBe(false);
+    expect(camp.nodeId).toBeNull();
+    e.advance(0.2);
+    expect(camp.status).toContain('Waiting for stone outcrop within ' + CAMP_RADIUS + ' tiles');
+  });
+
+  it('gathering hut picks its own berries, hides the bushes when bare and they grow back', () => {
+    const e = new TownEngine();
+    grant(e, 2000);
+    const spot = findCampSpot(e, 'gathering_hut', 'berries');
+    expect(spot).toBeTruthy();
+    const hut = placeCamp(e, 'gathering_hut', spot!.gx, spot!.gz);
+    expect(hut.nodeId).toBe(spot!.node.id);
+    e.advance(0.2);
+    expect(hut.status).toContain('Picking berries at (' + spot!.node.gx + ', ' + spot!.node.gz + ')');
+    expect(hut.recipe).toBe('berries');
+    const b0 = spot!.node.amount;
+    e.advance(4.1);
     expect(e.getSnapshot().resources.berries).toBe(1);
-    expect(setup!.node.amount).toBe(b0 - 1);
-    // three picks (t=4.2, 8.4, 12.6) and one regrow (t=9) by t=13.4
-    e.advance(4.1);
-    e.advance(4.1);
-    e.advance(0.8);
-    expect(e.getSnapshot().resources.berries).toBe(3);
-    expect(setup!.node.amount).toBe(b0 - 3 + 1);
-    // berries count as food: households keep growing
-    expect(e.getSnapshot().pop).toBeGreaterThanOrEqual(4);
+    expect(spot!.node.amount).toBe(b0 - 1);
+    // pick the bush bare: the node stays bound at 0 while the decoration is gone
+    let guard = 0;
+    while (spot!.node.amount > 0 && guard++ < 2000) e.advance(0.1);
+    expect(spot!.node.amount).toBe(0);
+    e.advance(0.05);
+    expect(e.nodes.some((n) => n.id === spot!.node.id)).toBe(true);
+    expect(hut.nodeId).toBe(spot!.node.id);
+    expect(hut.status).toContain('Waiting for the berry bushes to regrow');
+    const snap = e.getSnapshot();
+    expect(snap.nodes.some((n) => n.id === spot!.node.id && n.amount === 0)).toBe(true);
+    // regrowth brings the bushes back (decoration returns) and the hut resumes picking
+    const picked = hut.totalProduced;
+    let regrow = 0;
+    while (spot!.node.amount === 0 && regrow++ < 400) e.advance(0.05);
+    expect(spot!.node.amount).toBeGreaterThan(0);
+    expect(hut.status).toContain('Picking berries at (');
+    e.advance(20);
+    expect(hut.totalProduced).toBeGreaterThan(picked);
   });
 
-  it('fishing hut nets fish from a shoal within 12 tiles of a fishing zone', () => {
+  it('fishing hut nets its bound shoal and waits for it to restock when empty', () => {
     const e = new TownEngine();
-    const setup = findCampSetup(e, 'fishing_hut', 'fish');
-    expect(setup, 'a fish shoal within 12 tiles of a road-side block').toBeTruthy();
-    e.paintZone('fishing', setup!.node.gx, setup!.node.gz);
-    const hut = place(e, 'fishing_hut', setup!.gx, setup!.gz);
+    grant(e, 2000);
+    const spot = findCampSpot(e, 'fishing_hut', 'fish');
+    expect(spot).toBeTruthy();
+    const hut = placeCamp(e, 'fishing_hut', spot!.gx, spot!.gz);
+    expect(hut.nodeId).toBe(spot!.node.id);
     e.advance(0.2);
-    expect(hut.status).toContain('Netting fish at (' + setup!.node.gx + ', ' + setup!.node.gz + ')');
-    const f0 = setup!.node.amount;
-    e.advance(5.3);
+    expect(hut.status).toContain('Netting fish at (' + spot!.node.gx + ', ' + spot!.node.gz + ')');
+    const f0 = spot!.node.amount;
+    e.advance(5.1);
     expect(e.getSnapshot().resources.fish).toBe(1);
-    expect(setup!.node.amount).toBe(f0 - 1);
-    expect(e.getSnapshot().resources.fish).toBeLessThanOrEqual(80);
+    expect(spot!.node.amount).toBe(f0 - 1);
+    let guard = 0;
+    while (spot!.node.amount > 0 && guard++ < 2000) e.advance(0.1);
+    expect(spot!.node.amount).toBe(0);
+    e.advance(0.05);
+    expect(hut.nodeId).toBe(spot!.node.id);
+    expect(hut.status).toContain('Waiting for the fish shoal to regrow');
+    const netted = hut.totalProduced;
+    let regrow = 0;
+    while (spot!.node.amount === 0 && regrow++ < 500) e.advance(0.05);
+    expect(spot!.node.amount).toBeGreaterThan(0);
+    expect(hut.status).toContain('Netting fish at (');
+    e.advance(20);
+    expect(hut.totalProduced).toBeGreaterThan(netted);
+  });
+
+  it('hunting camp hunts its bound game pack for meat and the pen empties until the pack regrows', () => {
+    const e = new TownEngine();
+    grant(e, 2000);
+    const spot = findCampSpot(e, 'hunting_camp', 'game');
+    expect(spot).toBeTruthy();
+    const camp = placeCamp(e, 'hunting_camp', spot!.gx, spot!.gz);
+    expect(camp.nodeId).toBe(spot!.node.id);
+    e.advance(0.2);
+    expect(camp.status).toContain('Hunting game at (' + spot!.node.gx + ', ' + spot!.node.gz + ')');
+    expect(camp.recipe).toBe('meat');
+    const a0 = spot!.node.amount;
+    const meat0 = e.getSnapshot().resources.meat;
+    e.advance(4.6);
+    expect(e.getSnapshot().resources.meat).toBe(meat0 + NODE_DEFS.game.yield);
+    expect(spot!.node.amount).toBe(a0 - NODE_DEFS.game.yield);
+    // hunt the pack out: node stays bound at 0, animals leave the pen
+    let guard = 0;
+    while (spot!.node.amount > 0 && guard++ < 2000) e.advance(0.1);
+    expect(spot!.node.amount).toBe(0);
+    e.advance(0.05);
+    expect(e.nodes.some((n) => n.id === spot!.node.id)).toBe(true);
+    expect(camp.nodeId).toBe(spot!.node.id);
+    expect(camp.status).toContain('Waiting for the game pack to regrow');
+    expect(camp.recipe).toBe('');
+    // the pack regrows (animals return to the pen) and the hunt resumes
+    const hunted = camp.totalProduced;
+    let regrow = 0;
+    while (spot!.node.amount === 0 && regrow++ < 500) e.advance(0.05);
+    expect(spot!.node.amount).toBeGreaterThan(0);
+    expect(camp.status).toContain('Hunting game at (');
+    expect(camp.recipe).toBe('meat');
+    e.advance(20);
+    expect(camp.totalProduced).toBeGreaterThan(hunted);
+  });
+
+  it('spawns a random node on a free tile every 60s of game time and stops at the map cap', () => {
+    const e = new TownEngine();
+    const start = e.nodes.length;
+    const cap = Math.round(start * NODE_RESPAWN_CAP_MULT);
+    expect(e.getSnapshot().nodeSpawnIn).toBeGreaterThan(NODE_RESPAWN_SECONDS - 1);
+    e.advance(NODE_RESPAWN_SECONDS - 5);
+    expect(e.nodes.length).toBe(start);
+    e.advance(5.2);
+    expect(e.nodes.length).toBe(start + 1);
+    const fresh = e.nodes[e.nodes.length - 1];
+    expect(NODE_ORDER).toContain(fresh.type);
+    expect(e.getBuildingAt(fresh.gx, fresh.gz)).toBeUndefined();
+    expect(e.zoneAt(fresh.gx, fresh.gz)).toBeUndefined();
+    expect(e.nodes.filter((n) => n.gx === fresh.gx && n.gz === fresh.gz)).toHaveLength(1);
+    expect(e.getSnapshot().nodeSpawnIn).toBeLessThan(NODE_RESPAWN_SECONDS);
+    // keep playing: one spawn per minute until the cap is reached, then it stays flat
+    for (let i = 0; i < 20 && e.nodes.length < cap; i++) e.advance(NODE_RESPAWN_SECONDS);
+    expect(e.nodes.length).toBe(cap);
+    e.advance(NODE_RESPAWN_SECONDS * 3);
+    expect(e.nodes.length).toBe(cap);
   });
 });
 
@@ -524,5 +591,77 @@ describe('Phase 1 catalog integrity', () => {
     expect(BUILDING_DEFS.paved_road.needsRoad).toBe(false);
     expect(BUILDING_DEFS.manor.unique).toBe(true);
     expect(new Set(ZONE_ORDER)).toEqual(new Set<ZoneType>(['residential', 'woodcutting', 'reforestation', 'foraging', 'fishing', 'patrol']));
+  });
+});
+
+describe('map sizes', () => {
+  it('builds 28, 44 and 64 tile islands with area-scaled nodes and a centered starter hamlet', () => {
+    for (const key of MAP_SIZE_ORDER) {
+      const grid = MAP_SIZES[key];
+      const e = new TownEngine(grid);
+      expect(e.grid).toBe(grid);
+      const snap = e.getSnapshot();
+      expect(snap.grid).toBe(grid);
+      const counts = TownEngine.scatterCounts(grid);
+      for (const t of NODE_ORDER) expect(e.nodes.filter((n) => n.type === t)).toHaveLength(counts[t]);
+      for (const n of e.nodes) {
+        expect(n.gx).toBeGreaterThanOrEqual(0);
+        expect(n.gz).toBeGreaterThanOrEqual(0);
+        expect(n.gx).toBeLessThan(grid);
+        expect(n.gz).toBeLessThan(grid);
+      }
+      // starter hamlet sits near the middle of every island
+      const hall = e.buildings.find((b) => b.type === 'town_hall')!;
+      expect(Math.abs(hall.gx + hall.w / 2 - grid / 2)).toBeLessThanOrEqual(8);
+      expect(Math.abs(hall.gz + hall.d / 2 - grid / 2)).toBeLessThanOrEqual(8);
+      // new corners are buildable territory, outside the grid is not
+      expect(e.canPlace('road', 1, 1, 0).ok).toBe(true);
+      expect(e.canPlace('road', grid - 2, grid - 2, 0).ok).toBe(true);
+      expect(e.canPlace('road', grid, 1, 0).ok).toBe(false);
+      expect(mapSizeOfGrid(grid)).toBe(key);
+    }
+    const total = (grid: number) => Object.values(TownEngine.scatterCounts(grid)).reduce((a, b) => a + b, 0);
+    expect(total(MAP_SIZES.small)).toBe(34);
+    expect(total(MAP_SIZES.large) / total(MAP_SIZES.small)).toBeGreaterThan(4.5);
+    expect(new TownEngine().grid).toBe(MAP_SIZES.small); // later tests expect the small map
+  });
+});
+
+describe('save and load', () => {
+  it('round-trips a medium town with its camp binding, nodes, zones and spawn timers', () => {
+    const e = new TownEngine(MAP_SIZES.medium);
+    grant(e, 2000);
+    const spot = findCampSpot(e, 'hunting_camp', 'game');
+    expect(spot).toBeTruthy();
+    const camp = placeCamp(e, 'hunting_camp', spot!.gx, spot!.gz);
+    expect(e.paintZone('foraging', 2, 2).ok).toBe(true);
+    e.advance(7.3);
+    const before = e.getSnapshot();
+    const data = JSON.parse(JSON.stringify(e.serialize())) as ReturnType<TownEngine['serialize']>;
+    const loaded = TownEngine.load(data);
+    expect(loaded.grid).toBe(MAP_SIZES.medium);
+    expect(mapSizeOfGrid(loaded.grid)).toBe('medium');
+    const after = loaded.getSnapshot();
+    expect(after.grid).toBe(before.grid);
+    expect(after.coins).toBe(before.coins);
+    expect(after.resources).toEqual(before.resources);
+    expect(after.zones).toEqual(before.zones);
+    expect(after.parcels).toEqual(before.parcels);
+    expect(after.day).toBe(before.day);
+    expect(after.clock).toBe(before.clock);
+    expect(after.nodeSpawnIn).toBeCloseTo(before.nodeSpawnIn, 3);
+    expect(after.nodes.map((n) => n.id + ':' + n.type + '@' + n.gx + ',' + n.gz + ':' + n.amount)).toEqual(
+      before.nodes.map((n) => n.id + ':' + n.type + '@' + n.gx + ',' + n.gz + ':' + n.amount),
+    );
+    const loadedCamp = loaded.buildings.find((b) => b.id === camp.id)!;
+    expect(loadedCamp.nodeId).toBe(spot!.node.id);
+    expect(loadedCamp.nodeId).toBe(camp.nodeId);
+    // both towns keep simulating in lockstep after the reload
+    e.advance(60.2);
+    loaded.advance(60.2);
+    expect(loaded.getSnapshot().resources).toEqual(e.getSnapshot().resources);
+    expect(loaded.nodes.length).toBe(e.nodes.length);
+    expect(loaded.getSnapshot().coins).toBe(e.getSnapshot().coins);
+    expect(new TownEngine().grid).toBe(MAP_SIZES.small);
   });
 });

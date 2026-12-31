@@ -3,7 +3,7 @@ export type BuildingType =
   | 'wheat_field' | 'barley_field' | 'well'
   | 'mill' | 'bakery' | 'storage'
   | 'sheep_farm' | 'cattle_farm' | 'pig_farm' | 'slaughterhouse'
-  | 'lumber_camp' | 'stonecutter_camp' | 'forester_camp' | 'gathering_hut' | 'fishing_hut'
+  | 'lumber_camp' | 'stonecutter_camp' | 'forester_camp' | 'gathering_hut' | 'fishing_hut' | 'hunting_camp'
   | 'general_store' | 'meat_market' | 'street_vendor' | 'community_market';
 
 export type CategoryId = 'farming' | 'extraction' | 'production' | 'livestock' | 'markets' | 'town' | 'roads' | 'zones' | 'land';
@@ -32,6 +32,8 @@ export interface BuildingDef {
   jobs: number;
   needsRoad: boolean;
   needsWater: boolean;
+  /** Extraction camps must be placed so their footprint covers a resource node of this type. */
+  needsNode?: NodeType;
   unique?: boolean;
   desc: string;
   anim: string;
@@ -117,6 +119,8 @@ export interface Building {
   roadLink: CellRef | null;
   /** Children attending lessons when this building is a school. */
   pupils: number;
+  /** Resource node this camp is bound to (camps harvest only their bound node), or null. */
+  nodeId: string | null;
 }
 
 export interface GoalState {
@@ -154,7 +158,10 @@ export interface ZoneCell {
   zone: ZoneType;
 }
 
-export type NodeType = 'forest' | 'stone' | 'berries' | 'fish';
+export type NodeType = 'forest' | 'stone' | 'berries' | 'fish' | 'game';
+
+/** Game pack species stored on a `game` node's `variant`. */
+export const GAME_SPECIES = ['rabbit', 'turkey', 'boar'] as const;
 
 export interface NodeDef {
   type: NodeType;
@@ -181,6 +188,8 @@ export interface ResourceNode {
   amount: number;
   max: number;
   regrowTimer: number;
+  /** Species index (GAME_SPECIES) for `game` nodes; undefined for other types. */
+  variant?: number;
 }
 
 export type ParcelId = 'north' | 'east' | 'south' | 'west';
@@ -224,4 +233,8 @@ export interface Snapshot {
   zoneCounts: Record<ZoneType, number>;
   parcels: Record<ParcelId, boolean>;
   manor: { radius: number; houses: number; houseIds: string[] };
+  /** Map edge length in tiles (28, 44 or 64). */
+  grid: number;
+  /** Seconds of game time until the next resource node spawns. */
+  nodeSpawnIn: number;
 }

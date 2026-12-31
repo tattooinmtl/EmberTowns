@@ -1,5 +1,5 @@
 import './styles.css';
-import { BUILDING_DEFS, GRID, HALF_GRID } from './sim/config';
+import { BUILDING_DEFS, HALF_GRID, MAP_SIZES, type MapSize } from './sim/config';
 import { TownEngine, centerOfBuilding, footprintFor } from './sim/engine';
 import type { AddonType, BakeryMode, ParcelId, Rot, Snapshot } from './sim/types';
 import type { MapCamera } from './render/camera';
@@ -7,6 +7,7 @@ import { GameWorld, isZoneTool, zoneOfTool, type Tool } from './render/world';
 import { loadSettings, type GraphicsSettings } from './settings';
 import { Hud, type CameraCmd, type ToastTone } from './ui/hud';
 import { MenuUI } from './ui/menu';
+import { readSave, writeSave, type SaveMeta } from './save';
 
 interface GhostDebug {
   tool: Tool;
@@ -33,7 +34,12 @@ interface SettingsDebug extends GraphicsSettings {
 
 interface EmberDebug {
   ready: boolean;
-  engine: TownEngine;
+  readonly engine: TownEngine;
+  mapSize(): MapSize;
+  newGame(grid: number): void;
+  continueFromSave(): boolean;
+  saveNow(): boolean;
+  saveMeta(): SaveMeta | null;
   world: GameWorld;
   cam: MapCamera;
   snapshot(): Snapshot;
@@ -59,7 +65,7 @@ declare global {
 }
 
 const canvas = document.getElementById('scene') as HTMLCanvasElement;
-const engine = new TownEngine();
+let engine = new TownEngine(MAP_SIZES.small);
 const world = new GameWorld(canvas);
 let settings: GraphicsSettings = loadSettings();
 
@@ -76,6 +82,8 @@ let realTime = 0;
 let hudAccum = 0;
 let ghostFrameSkip = 0;
 let booted = false;
+let saveAccum = 0;
+const AUTOSAVE_SECONDS = 8;
 
 // ---------------------------------------------------------------- frame generation + FPS
 
@@ -217,7 +225,45 @@ function startGame(): void {
   keys.clear();
   pointer.inside = false;
   lastFrame = performance.now();
+  saveAccum = 0;
+  writeSave(engine);
   refreshHudNow();
+}
+
+/** Swap the live preview town behind the start menu when the player picks another map size. */
+function previewMapSize(size: MapSize): void {
+  if (!inMenu) return;
+  const grid = MAP_SIZES[size];
+  if (engine.grid === grid) return;
+  engine = new TownEngine(grid);
+  world.resetForMap();
+  syncWorld();
+  refreshHudNow();
+}
+
+/** Resume the town stored in this browser's localStorage (map size included) and start the game. */
+function continueFromSave(): boolean {
+  const file = readSave();
+  if (!file) {
+    menu.setSaveInfo(null);
+    return false;
+  }
+  try {
+    engine = TownEngine.load(file.town);
+  } catch {
+    menu.setSaveInfo(null);
+    return false;
+  }
+  selectedId = null;
+  tool = null;
+  rot = 0;
+  world.resetForMap();
+  world.setGhostTool(null);
+  hud.setActiveTool(null);
+  syncWorld();
+  refreshHudNow();
+  startGame();
+  return true;
 }
 
 const hud = new Hud({
@@ -237,6 +283,10 @@ const hud = new Hud({
 const menu = new MenuUI(
   {
     onPlay: () => startGame(),
+    onContinue: () => {
+      continueFromSave();
+    },
+    onMapSize: (size) => previewMapSize(size),
     onOpenHelp: () => {
       keys.clear();
       hud.openHelp();
@@ -247,6 +297,7 @@ const menu = new MenuUI(
   settings,
 );
 menu.setGpuInfo(world.getGpuInfo());
+menu.setSaveInfo(readSave()?.meta ?? null);
 applyGraphicsSettings(settings);
 
 // ---------------------------------------------------------------- HUD plumbing
@@ -755,7 +806,20 @@ window.addEventListener('resize', () => {
 
 const debug: EmberDebug = {
   ready: false,
-  engine,
+  get engine() {
+    return engine;
+  },
+  mapSize: () => menu.getMapSize(),
+  newGame(grid: number): void {
+    if (!inMenu) return;
+    engine = new TownEngine(grid);
+    world.resetForMap();
+    syncWorld();
+    refreshHudNow();
+  },
+  continueFromSave: () => continueFromSave(),
+  saveNow: () => writeSave(engine),
+  saveMeta: () => readSave()?.meta ?? null,
   world,
   cam: world.cam,
   snapshot: () => engine.getSnapshot(),
@@ -862,6 +926,13 @@ function frame(now: number): void {
     world.update(simDt, dtReal, simTime, realTime);
     drainSimEvents();
 
+    // browser autosave: a full town snapshot into localStorage every few seconds of play
+    saveAccum += dtReal;
+    if (saveAccum >= AUTOSAVE_SECONDS) {
+      saveAccum = 0;
+      writeSave(engine);
+    }
+
     if (tool && pointer.inside) {
       ghostFrameSkip = (ghostFrameSkip + 1) % 3;
       if (ghostFrameSkip === 0) computeGhost();
@@ -903,6 +974,14 @@ function frame(now: number): void {
     }, 220);
   }
 }
+
+// flush the latest town when the tab is hidden or closed so Continue picks up exactly where you left off
+window.addEventListener('pagehide', () => {
+  if (!inMenu) writeSave(engine);
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && !inMenu) writeSave(engine);
+});
 
 refreshHudNow();
 requestAnimationFrame(frame);

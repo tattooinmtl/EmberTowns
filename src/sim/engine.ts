@@ -1,11 +1,11 @@
 import {
   ADDONS, BAKERY_CYCLE, BASE_CAP, BUILDING_DEFS, CAMP_RADIUS, CAMP_ZONE_RADIUS, DAY_SECONDS, DAY_START_HOUR,
   DEMOLISH_REFUND, FARMS, FARM_CYCLES, FIELD_CYCLE, FORESTER_PLANT_CYCLE, FORESTER_SMALL_RADIUS, GRID, GROW_SECONDS,
-  HALF_GRID, HOUSE_CAPACITY, LEAVE_SECONDS, MANOR_GROW_BONUS, MANOR_RADIUS, MANOR_TAX_BONUS, MARKETS, MILL_CYCLE,
-  NODE_DEFS, NODE_SCATTER, NODE_STARTER_MARGIN, PARCEL_DEFS, PARCEL_ORDER, PARK_GROW_BONUS,
+  HALF_GRID, HOUSE_CAPACITY, LEAVE_SECONDS, MANOR_GROW_BONUS, MANOR_RADIUS, MANOR_TAX_BONUS, MAP_SIZES, MARKETS, MILL_CYCLE,
+  NODE_DEFS, NODE_ORDER, NODE_RESPAWN_CAP_MULT, NODE_RESPAWN_SECONDS, NODE_SCATTER, NODE_STARTER_MARGIN, PARCEL_DEFS, PARCEL_ORDER, PARK_GROW_BONUS,
   PAVED_ROAD_GROW_BONUS, RESOURCE_KEYS, RES_BY_KEY, SCHOOL_GROW_BONUS, SCHOOL_SEATS, SCHOOL_TAX_BONUS,
   SLAUGHTER_CYCLE, STARTER_STOCK, START_COINS, STORAGE_CAP, TAX_CYCLE, TAX_PER_POP, TOWN_HALL_CAP, WELL_RADIUS,
-  ZONE_BUILD_INTERVAL, isRoadType, marketPrice, parcelAtCell, parcelCell,
+  ZONE_BUILD_INTERVAL, isRoadType, marketPrice, parcelAtCell, parcelCell, setGridSize,
 } from './config';
 import type {
   AddonType, BakeryMode, Building, BuildingType, CellRef, GoalState, NodeType, ParcelId, RecipeKey, ResourceKey,
@@ -15,16 +15,36 @@ import type {
 const FOOD_KEYS: ResourceKey[] = ['bread', 'cake', 'meat', 'eggs', 'vegetables', 'pork', 'berries', 'fish'];
 const ANIMALS: ResourceKey[] = ['sheep', 'cattle', 'pigs'];
 
-/** Small deterministic PRNG so resource nodes land on the same cells every new game. */
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+/** Small deterministic PRNG (one step) so resource nodes land on the same cells every new game. State lives in EngineState so it saves with the town. */
+function nextRandom(state: { rngState: number }): number {
+  state.rngState = (state.rngState + 0x6d2b79f5) >>> 0;
+  let t = state.rngState;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+/** Plain-JSON snapshot of a whole town, used by the localStorage save system. */
+export interface SerializedTown {
+  v: 1;
+  grid: number;
+  coins: number;
+  time: number;
+  speed: number;
+  resources: Record<ResourceKey, number>;
+  buildings: Building[];
+  nextId: number;
+  soldTotal: number;
+  completedGoals: string[];
+  villagers: Villager[];
+  nextVillagerId: number;
+  nodes: ResourceNode[];
+  nextNodeId: number;
+  zones: Array<[string, ZoneType]>;
+  parcels: Record<ParcelId, boolean>;
+  zoneTimer: number;
+  rngState: number;
+  nodeSpawnTimer: number;
 }
 
 function emptyZoneCounts(): Record<ZoneType, number> {
@@ -71,6 +91,9 @@ interface EngineState {
   zoneTimer: number;
   manorHouses: string[];
   manorSet: Set<string>;
+  grid: number;
+  rngState: number;
+  nodeSpawnTimer: number;
 }
 
 const VILLAGER_NAMES = [
@@ -148,8 +171,13 @@ function pickRoadLink(b: Building, roads: Set<string>): CellRef | null {
 export class TownEngine {
   private state: EngineState;
 
-  constructor() {
+  constructor(grid: number = MAP_SIZES.small) {
+    const size = Math.max(16, Math.round(grid));
+    setGridSize(size);
     this.state = {
+      grid: size,
+      rngState: 0xe3b3a7,
+      nodeSpawnTimer: 0,
       coins: START_COINS,
       time: 0,
       speed: 1,
@@ -188,6 +216,19 @@ export class TownEngine {
     this.state.events = [];
   }
 
+  /** Edge length of this town's map in tiles. */
+  get grid(): number {
+    return this.state.grid;
+  }
+
+  /** Node count of each type scattered at the start of a game of this map size. */
+  static scatterCounts(grid: number): Record<NodeType, number> {
+    const areaFactor = (grid * grid) / (MAP_SIZES.small * MAP_SIZES.small);
+    const out = {} as Record<NodeType, number>;
+    for (const t of NODE_ORDER) out[t] = Math.max(1, Math.round(NODE_SCATTER[t] * areaFactor));
+    return out;
+  }
+
   /** Scatter the island's starting resource nodes outside the starter hamlet. */
   private scatterNodes(): void {
     const starter = this.state.buildings;
@@ -199,15 +240,14 @@ export class TownEngine {
         }
       }
     }
-    const rnd = mulberry32(0xe3b3a7);
+    const counts = TownEngine.scatterCounts(this.state.grid);
     const taken = new Set<string>();
-    for (const type of Object.keys(NODE_SCATTER) as NodeType[]) {
-      const def = NODE_DEFS[type];
+    for (const type of NODE_ORDER) {
       let placed = 0;
       let guard = 0;
-      while (placed < NODE_SCATTER[type] && guard++ < 4000) {
-        const gx = Math.floor(rnd() * GRID);
-        const gz = Math.floor(rnd() * GRID);
+      while (placed < counts[type] && guard++ < 8000) {
+        const gx = Math.floor(nextRandom(this.state) * GRID);
+        const gz = Math.floor(nextRandom(this.state) * GRID);
         const key = cellKey(gx, gz);
         if (blocked.has(key) || this.state.cells.has(key) || taken.has(key)) continue;
         taken.add(key);
@@ -217,7 +257,7 @@ export class TownEngine {
     }
   }
 
-  private addNode(type: NodeType, gx: number, gz: number): ResourceNode {
+  private addNode(type: NodeType, gx: number, gz: number, variant?: number): ResourceNode {
     const def = NODE_DEFS[type];
     const node: ResourceNode = {
       id: 'n' + this.state.nextNodeId++,
@@ -226,25 +266,40 @@ export class TownEngine {
       max: def.amount,
       regrowTimer: 0,
     };
+    if (type === 'game') node.variant = variant ?? (Math.floor(nextRandom(this.state) * 3) % 3);
     this.state.nodes.push(node);
     return node;
+  }
+
+  /** True when some camp already harvests this node. */
+  private nodeBound(id: string): boolean {
+    return this.state.buildings.some((b) => b.nodeId === id);
   }
 
   // ---------------------------------------------------------------- setup
 
   private buildStarterTown(): void {
-    this.addStarter('town_hall', 11, 8, 0);
-    for (let z = 11; z <= 18; z++) this.addStarter('road', 12, z, 0);
-    for (const x of [13, 14, 15]) this.addStarter('road', x, 15, 0);
-    this.addStarter('house', 10, 12, 0, 2);
-    this.addStarter('house', 13, 12, 0, 2);
-    this.addStarter('well', 10, 15, 0);
+    // keep the hamlet around the middle of whatever map size is chosen
+    const ox = Math.floor((this.state.grid - 28) / 2);
+    this.addStarter('town_hall', 11 + ox, 8 + ox, 0);
+    for (let z = 11; z <= 18; z++) this.addStarter('road', 12 + ox, z + ox, 0);
+    for (const x of [13, 14, 15]) this.addStarter('road', x + ox, 15 + ox, 0);
+    this.addStarter('house', 10 + ox, 12 + ox, 0, 2);
+    this.addStarter('house', 13 + ox, 12 + ox, 0, 2);
+    this.addStarter('well', 10 + ox, 15 + ox, 0);
   }
 
   private createBuilding(type: BuildingType, gx: number, gz: number, rot: Rot, starter: boolean, residents: number): Building {
     const { w, d } = footprintFor(type, rot);
+    const def = BUILDING_DEFS[type];
+    // extraction camps bind to a matching resource node inside their footprint and keep it alive
+    const inFoot = (n: ResourceNode): boolean => n.gx >= gx && n.gx < gx + w && n.gz >= gz && n.gz < gz + d;
+    const boundNode = def.needsNode
+      ? this.state.nodes.find((n) => n.type === def.needsNode && inFoot(n) && !this.nodeBound(n.id)) ?? null
+      : null;
     const b: Building = {
       id: 'b' + this.state.nextId++,
+      nodeId: boundNode ? boundNode.id : null,
       type, gx, gz, rot, w, d,
       addon: 'none',
       bakeryMode: 'auto',
@@ -280,7 +335,8 @@ export class TownEngine {
         if (type !== 'house') this.state.zones.delete(key);
       }
     }
-    const covers = (n: ResourceNode): boolean => n.gx >= gx && n.gx < gx + w && n.gz >= gz && n.gz < gz + d;
+    const boundId = b.nodeId;
+    const covers = (n: ResourceNode): boolean => n.id !== boundId && inFoot(n);
     if (this.state.nodes.some(covers)) this.state.nodes = this.state.nodes.filter((n) => !covers(n));
     return b;
   }
@@ -376,6 +432,13 @@ export class TownEngine {
       }
     }
     if (locked) return { ...base, ok: false, reason: 'Outside EmberTowns territory — survey that parcel first.' };
+    if (def.needsNode) {
+      const need = def.needsNode;
+      const hasNode = this.state.nodes.some((n) => n.type === need && !this.nodeBound(n.id) && n.gx >= gx && n.gx < gx + w && n.gz >= gz && n.gz < gz + d);
+      if (!hasNode) {
+        return { ...base, ok: false, reason: 'Must be placed on ' + NODE_DEFS[need].name.toLowerCase() + ' — cover one of its tiles with the camp.' };
+      }
+    }
     for (let x = gx; x < gx + w; x++) {
       for (let z = gz; z < gz + d; z++) {
         if (this.state.cells.has(cellKey(x, z))) return { ...base, ok: false, reason: 'That ground is already occupied.' };
@@ -530,10 +593,47 @@ export class TownEngine {
     this.state.time += dt;
     this.refreshEnvironment();
     this.runZones(dt);
+    this.runNodeSpawn(dt);
     this.runHouses(dt);
     this.computeWorkforce();
     this.runOtherBuildings(dt);
     this.refreshGoals();
+  }
+
+  /** Every NODE_RESPAWN_SECONDS of game time a new node of a random type appears on a free tile. */
+  private runNodeSpawn(dt: number): void {
+    const s = this.state;
+    s.nodeSpawnTimer += dt;
+    while (s.nodeSpawnTimer >= NODE_RESPAWN_SECONDS) {
+      s.nodeSpawnTimer -= NODE_RESPAWN_SECONDS;
+      this.spawnRandomNode();
+    }
+  }
+
+  private spawnRandomNode(): void {
+    const s = this.state;
+    const counts = TownEngine.scatterCounts(s.grid);
+    const startTotal = NODE_ORDER.reduce((a, t) => a + counts[t], 0);
+    if (s.nodes.length >= Math.round(startTotal * NODE_RESPAWN_CAP_MULT)) return;
+    let roll = nextRandom(s) * NODE_ORDER.reduce((a, t) => a + NODE_SCATTER[t], 0);
+    let type: NodeType = NODE_ORDER[0];
+    for (const t of NODE_ORDER) {
+      roll -= NODE_SCATTER[t];
+      if (roll <= 0) { type = t; break; }
+    }
+    const taken = new Set(s.nodes.map((n) => cellKey(n.gx, n.gz)));
+    for (let attempt = 0; attempt < 160; attempt++) {
+      const gx = Math.floor(nextRandom(s) * s.grid);
+      const gz = Math.floor(nextRandom(s) * s.grid);
+      const key = cellKey(gx, gz);
+      if (s.cells.has(key) || taken.has(key) || s.zones.has(key)) continue;
+      const node = this.addNode(type, gx, gz);
+      s.events.push({
+        type: 'toast', tone: 'info',
+        text: NODE_DEFS[type].icon + ' New ' + NODE_DEFS[type].name.toLowerCase() + ' appeared at (' + node.gx + ', ' + node.gz + ').',
+      });
+      return;
+    }
   }
 
   /** Node regrowth plus automatic house building inside painted residential zones. */
@@ -949,6 +1049,7 @@ export class TownEngine {
       case 'stonecutter_camp': this.runCamp(b, dt, 'stone', null); break;
       case 'gathering_hut': this.runCamp(b, dt, 'berries', 'foraging'); break;
       case 'fishing_hut': this.runCamp(b, dt, 'fish', 'fishing'); break;
+      case 'hunting_camp': this.runCamp(b, dt, 'game', null); break;
       case 'forester_camp': this.runForester(b, dt); break;
       default:
         if (def.jobs > 0) this.setStall(b, 'Waiting', 'idle');
@@ -1160,14 +1261,22 @@ export class TownEngine {
     }
   }
 
-  /** Nearest harvestable node of a type: nodes in the matching zone are preferred within the wider zone radius. */
-  private findWorkNode(camp: Building, nodeType: NodeType, zone: ZoneType | null): ResourceNode | null {
+  /** The node a camp is bound to (null when it was removed or never bound). */
+  private findBoundNode(b: Building, nodeType: NodeType): ResourceNode | null {
+    if (!b.nodeId) return null;
+    const n = this.state.nodes.find((o) => o.id === b.nodeId);
+    return n && n.type === nodeType ? n : null;
+  }
+
+  /** Replacement node for a camp whose own node is gone: nearest unbound node within reach (matching zone preferred within 12 tiles). */
+  private findRebindNode(camp: Building, nodeType: NodeType, zone: ZoneType | null): ResourceNode | null {
     const c = centerOfBuilding(camp);
     let best: ResourceNode | null = null;
     let bestZoned = false;
     let bestD = Infinity;
     for (const n of this.state.nodes) {
       if (n.type !== nodeType || n.amount <= 0) continue;
+      if (this.nodeBound(n.id)) continue;
       const nx = n.gx + 0.5 - HALF_GRID;
       const nz = n.gz + 0.5 - HALF_GRID;
       const d = Math.hypot(nx - c.x, nz - c.z);
@@ -1192,16 +1301,27 @@ export class TownEngine {
       this.setStall(b, 'Storage full — waiting for room', 'blocked');
       return;
     }
-    const node = this.findWorkNode(b, nodeType, zone);
+    let node = this.findBoundNode(b, nodeType);
     if (!node) {
+      node = this.findRebindNode(b, nodeType, zone);
+      if (node) b.nodeId = node.id;
+    }
+    if (!node) {
+      b.nodeId = null;
       b.recipe = '';
-      const wait = nodeType === 'stone'
-        ? 'Waiting for a stone outcrop within ' + CAMP_RADIUS + ' tiles'
+      const wait = zone === null
+        ? 'Waiting for ' + def.name.toLowerCase() + ' within ' + CAMP_RADIUS + ' tiles'
         : 'Waiting for ' + def.name.toLowerCase() + ' within ' + CAMP_RADIUS + ' tiles (or a ' + zone + ' zone within ' + CAMP_ZONE_RADIUS + ')';
       this.setStall(b, wait, 'idle');
       return;
     }
-    const verb = nodeType === 'forest' ? 'Felling forest' : nodeType === 'stone' ? 'Quarrying stone' : nodeType === 'berries' ? 'Picking berries' : 'Netting fish';
+    if (node.amount <= 0) {
+      // regrowing node that is currently picked bare / netted empty / hunted out
+      b.recipe = '';
+      this.setStall(b, 'Waiting for the ' + def.name.toLowerCase() + ' to regrow', 'idle');
+      return;
+    }
+    const verb = nodeType === 'forest' ? 'Felling forest' : nodeType === 'stone' ? 'Quarrying stone' : nodeType === 'berries' ? 'Picking berries' : nodeType === 'fish' ? 'Netting fish' : 'Hunting game';
     b.active = true;
     b.tone = 'ok';
     b.recipe = out;
@@ -1216,6 +1336,7 @@ export class TownEngine {
     b.totalProduced += take;
     if (node.amount <= 0 && def.regrowEvery <= 0) {
       this.state.nodes = this.state.nodes.filter((n) => n.id !== node.id);
+      b.nodeId = null;
     }
   }
 
@@ -1343,7 +1464,90 @@ export class TownEngine {
       zoneCounts: this.zoneCounts(),
       parcels: { ...s.parcels },
       manor: { radius: MANOR_RADIUS, houses: s.manorHouses.length, houseIds: [...s.manorHouses] },
+      grid: s.grid,
+      nodeSpawnIn: Math.max(0, NODE_RESPAWN_SECONDS - s.nodeSpawnTimer),
     };
+  }
+
+  // ---------------------------------------------------------------- save / load
+
+  /** Plain-JSON snapshot of the whole town for the browser save system. */
+  serialize(): SerializedTown {
+    const s = this.state;
+    return {
+      v: 1,
+      grid: s.grid,
+      coins: s.coins,
+      time: s.time,
+      speed: s.speed,
+      resources: { ...s.resources },
+      buildings: s.buildings.map((b) => ({ ...b, roadLink: b.roadLink ? { ...b.roadLink } : null })),
+      nextId: s.nextId,
+      soldTotal: s.soldTotal,
+      completedGoals: [...s.completedGoals],
+      villagers: s.villagers.map((v) => ({ ...v })),
+      nextVillagerId: s.nextVillagerId,
+      nodes: s.nodes.map((n) => ({ ...n })),
+      nextNodeId: s.nextNodeId,
+      zones: [...s.zones.entries()],
+      parcels: { ...s.parcels },
+      zoneTimer: s.zoneTimer,
+      rngState: s.rngState,
+      nodeSpawnTimer: s.nodeSpawnTimer,
+    };
+  }
+
+  /** Rebuild a town from a SerializedTown snapshot (map size is restored too). */
+  static load(data: SerializedTown): TownEngine {
+    const size = Math.max(16, Math.round(data.grid));
+    setGridSize(size);
+    const e = Object.create(TownEngine.prototype) as TownEngine;
+    const buildings = data.buildings.map((b) => ({ ...b, roadLink: b.roadLink ? { ...b.roadLink } : null }));
+    const cells = new Map<string, string>();
+    for (const b of buildings) {
+      for (let x = b.gx; x < b.gx + b.w; x++) {
+        for (let z = b.gz; z < b.gz + b.d; z++) cells.set(cellKey(x, z), b.id);
+      }
+    }
+    e.state = {
+      grid: size,
+      rngState: data.rngState,
+      nodeSpawnTimer: data.nodeSpawnTimer,
+      coins: data.coins,
+      time: data.time,
+      speed: data.speed === 4 ? 4 : data.speed === 2 ? 2 : 1,
+      paused: false,
+      resources: { ...data.resources },
+      buildings,
+      cells,
+      nextId: data.nextId,
+      soldTotal: data.soldTotal,
+      events: [],
+      completedGoals: new Set(data.completedGoals),
+      pop: 0,
+      capacity: 0,
+      jobs: 0,
+      staffRatio: 1,
+      cap: BASE_CAP + TOWN_HALL_CAP,
+      waterRequired: 0,
+      waterCovered: 0,
+      villagers: data.villagers.map((v) => ({ ...v })),
+      nextVillagerId: data.nextVillagerId,
+      workers: 0,
+      children: 0,
+      pupils: 0,
+      growBonus: 0,
+      nodes: data.nodes.map((n) => ({ ...n })),
+      nextNodeId: data.nextNodeId,
+      zones: new Map(data.zones),
+      parcels: { ...data.parcels },
+      zoneTimer: data.zoneTimer,
+      manorHouses: [],
+      manorSet: new Set(),
+    };
+    e.step(0);
+    e.state.events = [];
+    return e;
   }
 
   private zoneCounts(): Record<ZoneType, number> {

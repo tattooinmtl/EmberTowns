@@ -3,8 +3,20 @@ import type {
   ResourceDef, ResourceKey, ZoneDef, ZoneType,
 } from './types';
 
-export const GRID = 28;
-export const HALF_GRID = GRID / 2;
+/** Selectable map edge lengths at game start (tiles). */
+export const MAP_SIZES = { small: 28, medium: 44, large: 64 } as const;
+export type MapSize = keyof typeof MAP_SIZES;
+export const MAP_SIZE_ORDER: MapSize[] = ['small', 'medium', 'large'];
+export const MAP_SIZE_LABEL: Record<MapSize, string> = { small: 'Small', medium: 'Medium', large: 'Large' };
+
+/** Current map edge length. Mutable so a new game can pick Small/Medium/Large (see setGridSize). */
+export let GRID: number = MAP_SIZES.small;
+export let HALF_GRID: number = GRID / 2;
+export function setGridSize(size: number): void {
+  GRID = Math.max(16, Math.round(size));
+  HALF_GRID = GRID / 2;
+}
+
 export const WORLD_ROOT_Y = 0.02;
 
 export const START_COINS = 600;
@@ -66,7 +78,7 @@ export const CATEGORIES: Array<{ id: CategoryId; name: string; icon: string }> =
 
 export const BUILD_ORDER: BuildingType[] = [
   'wheat_field', 'barley_field', 'well',
-  'lumber_camp', 'stonecutter_camp', 'forester_camp', 'gathering_hut', 'fishing_hut',
+  'lumber_camp', 'stonecutter_camp', 'forester_camp', 'gathering_hut', 'fishing_hut', 'hunting_camp',
   'mill', 'bakery', 'storage',
   'sheep_farm', 'cattle_farm', 'pig_farm', 'slaughterhouse',
   'general_store', 'meat_market', 'street_vendor', 'community_market',
@@ -136,15 +148,15 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDef> = {
   },
   lumber_camp: {
     type: 'lumber_camp', name: 'Lumber Camp', icon: '🪓', category: 'extraction', w: 2, d: 2, cost: 60, jobs: 1,
-    needsRoad: true, needsWater: false,
-    desc: 'Fells forest nodes within 6 tiles — or anywhere in a Woodcutting zone up to 12 tiles away — producing 2 wood every 5s. Depleted forests vanish; plant new ones with a Forester Camp.',
-    anim: 'Two-man saw works a log on the trestle, wood chips fly and the campfire smokes.',
+    needsRoad: true, needsWater: false, needsNode: 'forest',
+    desc: 'Must be placed on a forest node: the camp holds the tree in its corner and fells its own node for 2 wood every 5s. When that forest is exhausted the tree leaves the camp and it waits for a new forest within 6 tiles (or a Woodcutting zone up to 12 tiles away).',
+    anim: 'Two-man saw works a log on the trestle, wood chips fly and the campfire smokes; the corner tree sways while the forest lasts.',
   },
   stonecutter_camp: {
     type: 'stonecutter_camp', name: 'Stonecutter Camp', icon: '⛏️', category: 'extraction', w: 2, d: 2, cost: 80, jobs: 1,
-    needsRoad: true, needsWater: false,
-    desc: 'Quarries stone outcrops within 6 tiles, producing 2 stone every 6s. Outcrops are exhausted after 10 loads.',
-    anim: 'Pick swings at the rock face, chips scatter and the hoist pulley turns.',
+    needsRoad: true, needsWater: false, needsNode: 'stone',
+    desc: 'Must be placed on a stone outcrop: the camp holds the rock pile in its corner and quarries its own node for 2 stone every 6s. When the outcrop is exhausted the rock leaves the camp and it waits for a new outcrop within 6 tiles.',
+    anim: 'Pick swings at the rock face, chips scatter and the hoist pulley turns; the corner rock pile crumbles as it is quarried.',
   },
   forester_camp: {
     type: 'forester_camp', name: 'Forester Camp', icon: '🌱', category: 'extraction', w: 2, d: 2, cost: 70, jobs: 1,
@@ -154,15 +166,21 @@ export const BUILDING_DEFS: Record<BuildingType, BuildingDef> = {
   },
   gathering_hut: {
     type: 'gathering_hut', name: 'Gathering Hut', icon: '🧺', category: 'extraction', w: 2, d: 2, cost: 55, jobs: 1,
-    needsRoad: true, needsWater: false,
-    desc: 'Picks berries from berry bushes within 6 tiles — or in a Foraging zone up to 12 tiles away — 1 berry every 4s. Bushes regrow over time and berries feed your households.',
-    anim: 'Basket swings, bushes rustle and the hut chimney smokes.',
+    needsRoad: true, needsWater: false, needsNode: 'berries',
+    desc: 'Must be placed on berry bushes: the hut holds the bushes in its corner and picks its own node for 1 berry every 4s. Bushes regrow over time; when picked bare the bushes vanish from the hut until they grow back. Berries feed your households.',
+    anim: 'Basket swings, the corner berry bushes rustle and the hut chimney smokes.',
   },
   fishing_hut: {
     type: 'fishing_hut', name: 'Fishing Hut', icon: '🎣', category: 'extraction', w: 2, d: 2, cost: 65, jobs: 1,
-    needsRoad: true, needsWater: false,
-    desc: 'Nets fish from shoals within 6 tiles — or in a Fishing zone up to 12 tiles away — 1 fish every 5s. Shoals restock over time and fish feed your households.',
-    anim: 'Fishing rod casts and bobs, the float dips and the drying net sways.',
+    needsRoad: true, needsWater: false, needsNode: 'fish',
+    desc: 'Must be placed on a fish shoal: the hut keeps a pond in its corner and nets its own shoal for 1 fish every 5s. Shoals restock over time; when netted empty the pond vanishes from the hut until fish return. Fish feed your households.',
+    anim: 'Fishing rod casts and bobs, the float dips and fish leap in the corner pond.',
+  },
+  hunting_camp: {
+    type: 'hunting_camp', name: 'Hunting Camp', icon: '🏹', category: 'extraction', w: 2, d: 2, cost: 75, jobs: 1,
+    needsRoad: true, needsWater: false, needsNode: 'game',
+    desc: 'Must be placed on a game pack (rabbits, turkeys or boars): the camp keeps a pen of that game in its corner and hunts its own pack for 1 meat every 4.5s. Packs regrow over time; when hunted empty the animals leave the pen until the pack returns.',
+    anim: 'Rabbits hop, turkeys strut and boars root in the corner pen; the campfire smokes and meat hangs on the drying rack.',
   },
   wheat_field: {
     type: 'wheat_field', name: 'Wheat Field', icon: '🌾', category: 'farming', w: 3, d: 2, cost: 50, jobs: 1,
@@ -326,7 +344,7 @@ export const BAKERY_MODE_LABEL: Record<BakeryMode, string> = {
 
 // ---------------------------------------------------------------- resource nodes (Phase 1)
 
-export const NODE_ORDER: NodeType[] = ['forest', 'stone', 'berries', 'fish'];
+export const NODE_ORDER: NodeType[] = ['forest', 'stone', 'berries', 'fish', 'game'];
 
 export const NODE_DEFS: Record<NodeType, NodeDef> = {
   forest: {
@@ -345,10 +363,18 @@ export const NODE_DEFS: Record<NodeType, NodeDef> = {
     type: 'fish', name: 'Fish Shoal', icon: '🐟', resource: 'fish', yield: 1, cycle: 5, amount: 8, regrowEvery: 11,
     desc: 'A spring-fed shoal. Fishing Huts net fish; the shoal restocks over time.',
   },
+  game: {
+    type: 'game', name: 'Game Pack', icon: '🐗', resource: 'meat', yield: 1, cycle: 4.5, amount: 8, regrowEvery: 12,
+    desc: 'A pack of wild game — rabbits, turkeys or boars. Hunting Camps hunt it for meat; the pack regrows over time.',
+  },
 };
 
-/** How many nodes the island scatters at the start of a new game. */
-export const NODE_SCATTER: Record<NodeType, number> = { forest: 12, stone: 6, berries: 7, fish: 4 };
+/** How many nodes the island scatters at the start of a new game on the Small (28×28) map. */
+export const NODE_SCATTER: Record<NodeType, number> = { forest: 12, stone: 6, berries: 7, fish: 4, game: 5 };
+/** A new node of a random type appears on a free tile every this many seconds of game time. */
+export const NODE_RESPAWN_SECONDS = 60;
+/** Node spawns pause while the map holds this many nodes (relative to its starting scatter). */
+export const NODE_RESPAWN_CAP_MULT = 1.25;
 /** Cells within this Chebyshev distance of the starter buildings stay free of nodes. */
 export const NODE_STARTER_MARGIN = 2;
 
@@ -363,7 +389,7 @@ export const ZONE_DEFS: Record<ZoneType, ZoneDef> = {
   },
   woodcutting: {
     id: 'woodcutting', name: 'Woodcutting', icon: '🪵', color: '#b9773a',
-    desc: 'Mark forest to fell: Lumber Camps reach forest nodes in a Woodcutting zone up to 12 tiles away and chop them first.',
+    desc: 'Mark forest to fell: a Lumber Camp whose own forest is exhausted looks for a new forest in a Woodcutting zone up to 12 tiles away.',
   },
   reforestation: {
     id: 'reforestation', name: 'Reforestation', icon: '🌱', color: '#5f9f58',
@@ -371,11 +397,11 @@ export const ZONE_DEFS: Record<ZoneType, ZoneDef> = {
   },
   foraging: {
     id: 'foraging', name: 'Foraging', icon: '🫐', color: '#a070c0',
-    desc: 'Gathering ground: Gathering Huts reach berry bushes in a Foraging zone up to 12 tiles away.',
+    desc: 'Gathering ground: a Gathering Hut whose bushes were built over looks for new bushes in a Foraging zone up to 12 tiles away.',
   },
   fishing: {
     id: 'fishing', name: 'Fishing', icon: '🐟', color: '#5b93cc',
-    desc: 'Fishing water: Fishing Huts reach shoals in a Fishing zone up to 12 tiles away.',
+    desc: 'Fishing water: a Fishing Hut whose shoal was built over looks for new shoals in a Fishing zone up to 12 tiles away.',
   },
   patrol: {
     id: 'patrol', name: 'Patrol', icon: '🛡️', color: '#cc6152',

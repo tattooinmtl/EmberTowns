@@ -585,13 +585,16 @@ export class Hud {
       case 'lumber_camp':
       case 'stonecutter_camp':
       case 'gathering_hut':
-      case 'fishing_hut': {
-        const nodeType = b.type === 'lumber_camp' ? 'forest' : b.type === 'stonecutter_camp' ? 'stone' : b.type === 'gathering_hut' ? 'berries' : 'fish';
+      case 'fishing_hut':
+      case 'hunting_camp': {
+        const nodeType = b.type === 'lumber_camp' ? 'forest' : b.type === 'stonecutter_camp' ? 'stone' : b.type === 'gathering_hut' ? 'berries' : b.type === 'fishing_hut' ? 'fish' : 'game';
         const nd = NODE_DEFS[nodeType];
         const zone = nodeType === 'forest' ? 'Woodcutting' : nodeType === 'berries' ? 'Foraging' : nodeType === 'fish' ? 'Fishing' : null;
         out.push({ k: 'Produces', v: `${nd.yield} ${RES_BY_KEY[nd.resource].name.toLowerCase()} / ${nd.cycle}s`, cls: 'gold' });
         out.push({ k: 'Stored', v: `${Math.floor(res[nd.resource])} / ${cap}`, cls: res[nd.resource] >= cap ? 'bad' : undefined });
-        out.push({ k: 'Work radius', v: zone ? `${CAMP_RADIUS} tiles · ${zone} zone ${CAMP_ZONE_RADIUS}` : `${CAMP_RADIUS} tiles`, wide: true });
+        const bound = b.nodeId ? snap.nodes.find((n) => n.id === b.nodeId) : undefined;
+        out.push({ k: 'Bound node', v: bound ? `(${bound.gx}, ${bound.gz}) — ${bound.amount} / ${bound.max} left` : 'None — waiting for one in reach', cls: bound ? 'good' : undefined, wide: true });
+        out.push({ k: 'Re-bind range', v: zone ? `${CAMP_RADIUS} tiles · ${zone} zone ${CAMP_ZONE_RADIUS}` : `${CAMP_RADIUS} tiles`, wide: true });
         const left = snap.nodes.filter((n) => n.type === nodeType).length;
         out.push({ k: `${nd.name} sites`, v: `${left} on the island` });
         if (nd.regrowEvery > 0) out.push({ k: 'Regrows', v: `1 every ${nd.regrowEvery}s` });

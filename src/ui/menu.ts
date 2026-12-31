@@ -3,13 +3,19 @@ import {
   presetDisplayName, presetSpecs, saveSettings, settingsSummary, shortGpuName,
   type GraphicsSettings, type PresetId,
 } from '../settings';
+import { MAP_SIZES, MAP_SIZE_LABEL, MAP_SIZE_ORDER, type MapSize } from '../sim/config';
+import type { SaveMeta } from '../save';
 
 export interface MenuCallbacks {
   onPlay(): void;
+  onContinue(): void;
+  onMapSize(size: MapSize): void;
   onOpenHelp(): void;
   onSettingsChange(settings: GraphicsSettings): void;
   getGpu(): string;
 }
+
+const MAP_SIZE_AREA: Record<MapSize, string> = { small: 'standard', medium: '2.5× area', large: '5× area' };
 
 function must<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -35,7 +41,11 @@ export class MenuUI {
   private readonly startPreset = must('start-preset');
   private readonly startGpu = must('start-gpu');
   private readonly btnPlay = must<HTMLButtonElement>('btn-play');
+  private readonly btnContinue = must<HTMLButtonElement>('btn-continue');
+  private readonly mapSizeList = must('map-size-list');
+  private readonly saveInfo = must('start-save');
   private readonly btnOptions = must<HTMLButtonElement>('btn-options');
+  private mapSize: MapSize = 'small';
   private readonly btnHandbook = must<HTMLButtonElement>('btn-handbook');
   private readonly btnSettings = must<HTMLButtonElement>('btn-settings');
 
@@ -63,8 +73,10 @@ export class MenuUI {
     this.cb = cb;
     this.settings = clampSettings(initial);
     this.buildPresets();
+    this.buildMapSizes();
     this.bindEvents();
     this.syncUI();
+    this.syncMapSizes();
     document.body.classList.toggle('in-menu', !this.startMenu.hidden);
   }
 
@@ -107,6 +119,50 @@ export class MenuUI {
     this.startGpu.title = gpu;
   }
 
+  getMapSize(): MapSize {
+    return this.mapSize;
+  }
+
+  /** Show the Continue button and saved-town summary when a valid browser save exists. */
+  setSaveInfo(meta: SaveMeta | null): void {
+    if (!meta) {
+      this.btnContinue.hidden = true;
+      this.saveInfo.textContent = 'Autosave: your town is saved in this browser every few seconds.';
+      return;
+    }
+    this.btnContinue.hidden = false;
+    this.btnContinue.textContent = `⏩ Continue — Day ${meta.day} · ${meta.buildings} building${meta.buildings === 1 ? '' : 's'} · ${meta.grid}×${meta.grid}`;
+    this.saveInfo.textContent = 'A saved town was found in this browser. Continue resumes it — Start Building begins a new town and replaces the save.';
+  }
+
+  private buildMapSizes(): void {
+    this.mapSizeList.innerHTML = MAP_SIZE_ORDER.map((id) => {
+      const grid = MAP_SIZES[id];
+      return `<button type="button" class="map-size-btn" data-size="${id}" role="radio" aria-checked="false">
+        <span class="map-size-name">${esc(MAP_SIZE_LABEL[id])}</span>
+        <span class="map-size-dim">${grid}×${grid} tiles</span>
+        <span class="map-size-area">${esc(MAP_SIZE_AREA[id])}</span>
+      </button>`;
+    }).join('');
+  }
+
+  private syncMapSizes(): void {
+    const grid = MAP_SIZES[this.mapSize];
+    for (const btn of this.mapSizeList.querySelectorAll<HTMLElement>('.map-size-btn')) {
+      const on = btn.dataset.size === this.mapSize;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+    this.btnPlay.textContent = `▶ Start Building · ${MAP_SIZE_LABEL[this.mapSize]} ${grid}×${grid}`;
+  }
+
+  private selectMapSize(id: MapSize): void {
+    if (!MAP_SIZE_ORDER.includes(id) || id === this.mapSize) return;
+    this.mapSize = id;
+    this.syncMapSizes();
+    this.cb.onMapSize(id);
+  }
+
   // ---------------------------------------------------------------- setup
 
   private buildPresets(): void {
@@ -126,6 +182,12 @@ export class MenuUI {
 
   private bindEvents(): void {
     this.btnPlay.addEventListener('click', () => this.cb.onPlay());
+    this.btnContinue.addEventListener('click', () => this.cb.onContinue());
+    this.mapSizeList.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLElement>('.map-size-btn');
+      const id = btn?.dataset.size as MapSize | undefined;
+      if (id) this.selectMapSize(id);
+    });
     this.btnOptions.addEventListener('click', () => this.openSettings());
     this.btnHandbook.addEventListener('click', () => this.cb.onOpenHelp());
     this.btnSettings.addEventListener('click', () => this.openSettings());

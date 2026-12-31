@@ -82,16 +82,22 @@
           <p class="start-eyebrow">Medieval Town Builder</p>
           <h1 id="start-title">EmberTowns</h1>
           <p class="start-tagline">Raise a town from a handful of huts, a well and a dirt road. Connect roads, grow households and keep the reeve happy.</p>
+          <div class="start-maps">
+            <span class="start-maps-label">Map size</span>
+            <div id="map-size-list" class="map-size-list" role="radiogroup" aria-label="Map size"></div>
+          </div>
           <div class="start-actions">
+            <button id="btn-continue" class="start-btn start-btn-continue" type="button" hidden>⏩ Continue</button>
             <button id="btn-play" class="start-btn start-btn-primary" type="button">▶ Start Building</button>
             <button id="btn-options" class="start-btn" type="button">⚙ Options &amp; Graphics</button>
             <button id="btn-handbook" class="start-btn" type="button">📜 Handbook</button>
           </div>
+          <p id="start-save" class="start-save">Autosave: your town is saved in this browser every few seconds.</p>
           <div class="start-meta">
             <span id="start-preset" class="start-chip">Graphics: Desktop · GeForce RTX 3060</span>
             <span id="start-gpu" class="start-chip">GPU: detecting…</span>
           </div>
-          <p class="start-note">28 buildings · zones &amp; auto-houses · resource nodes &amp; camps · Manor House monument · paved roads · graphics presets from AMD Radeon 680M (3 GB) to RTX (8 GB)</p>
+          <p class="start-note">29 buildings · 3 map sizes (28×28 · 44×44 · 64×64) · extraction camps bound to resource nodes · hunting camp &amp; game packs · 60s node spawns · autosave</p>
         </div>
       </div>
 
@@ -227,6 +233,7 @@
                 <li><b>Wells</b> give water <i>coverage only</i> — no water is stored. Houses, fields, livestock farms and schools must sit within 6 tiles of a well.</li>
                 <li>Hook a new road to the starter road so villagers and carts can travel it.</li>
                 <li>Click any building to inspect it. Demolishing refunds 40% (the Town Hall is protected).</li>
+                <li>💾 <b>Autosave</b>: the town is saved in this browser's localStorage every 8 seconds and when the page closes — click <b>⏩ Continue</b> on the start menu to resume it.</li>
               </ul>
             </section>
             <section>
@@ -250,12 +257,12 @@
             <section>
               <h3>Zones, resource nodes &amp; monuments</h3>
               <ul>
-                <li>🗺️ <b>Zones</b> (Zones tab): pick a brush and click or drag to paint cells. <b>Residential</b> zones raise houses automatically on road-side 2×2 spots within 6 tiles of a well (80 coins each, one every 2.5s). <b>Woodcutting</b>, <b>Reforestation</b>, <b>Foraging</b> and <b>Fishing</b> zones extend the matching camp's reach to 12 tiles; <b>Patrol</b> reserves cells for the town watch. Use <b>Clear Zone</b> to erase paint.</li>
-                <li>🌲 <b>Resource nodes</b> dot the island: forests (wood), stone outcrops (stone), berry bushes (berries) and fish shoals (fish). Building over a node clears it. Wood and stone are stored like any resource; berries and fish count as food for households.</li>
-                <li>⛏️ <b>Extraction camps</b> (Extraction tab): 🪓 <b>Lumber Camp</b> fells forest for 2 wood / 5s; ⛏️ <b>Stonecutter Camp</b> quarries stone for 2 stone / 6s; 🧺 <b>Gathering Hut</b> picks berries; 🎣 <b>Fishing Hut</b> nets fish (bushes and shoals regrow); 🌱 <b>Forester Camp</b> plants new forest nodes in Reforestation zones (or within 4 tiles of camp) for a renewable wood supply.</li>
+                <li>🗺️ <b>Zones</b> (Zones tab): pick a brush and click or drag to paint cells. <b>Residential</b> zones raise houses automatically on road-side 2×2 spots within 6 tiles of a well (80 coins each, one every 2.5s). <b>Woodcutting</b>, <b>Foraging</b> and <b>Fishing</b> zones let an idle camp re-bind to a node in the zone up to 12 tiles away; <b>Reforestation</b> is where Forester Camps plant; <b>Patrol</b> reserves cells for the town watch. Use <b>Clear Zone</b> to erase paint.</li>
+                <li>🌲 <b>Resource nodes</b> dot the island: forests (wood), stone outcrops (stone), berry bushes (berries), fish shoals (fish) and game packs of rabbits, turkeys or boars (meat). Building over a node clears it (except a camp's own bound node). Every 60s of game time a new node of a random type appears on a free tile until the island reaches its cap. Wood and stone are stored like any resource; berries, fish and meat count as food for households.</li>
+                <li>⛏️ <b>Extraction camps</b> (Extraction tab): each camp is 2×2 and must be placed so its footprint <b>covers a matching node</b>, which it keeps in its front-right corner and harvests — nothing else. 🪓 <b>Lumber Camp</b> fells its forest for 2 wood / 5s; ⛏️ <b>Stonecutter Camp</b> quarries its outcrop for 2 stone / 6s; 🧺 <b>Gathering Hut</b> picks its berry bushes for 1 berry / 4s; 🎣 <b>Fishing Hut</b> nets its shoal for 1 fish / 5s; 🏹 <b>Hunting Camp</b> (75) hunts its game pack for 1 meat / 4.5s. When a forest or outcrop is exhausted the node vanishes and the corner decoration disappears; when bushes, shoals or packs are picked bare the decoration vanishes until they regrow. An idle camp re-binds to the nearest unbound matching node within 6 tiles (or in its matching zone up to 12 tiles). 🌱 <b>Forester Camp</b> plants new forest nodes in Reforestation zones (or within 4 tiles of camp) for a renewable wood supply.</li>
                 <li>🏡 <b>Manor House</b> monument: while it stands beside a road, houses within <b>7 tiles</b> grow <b>+25%</b> faster and each adds <b>+1 coin</b> to every tax collection. Select it to see its influence ring.</li>
                 <li>🛤️ <b>Paved roads</b> cost 9 coins, count as roads for every connection and auto-shape junctions with dirt and paved neighbours; houses linked to a paved road grow 10% faster.</li>
-                <li>🏞️ <b>Land parcels</b> (Land tab): the island's 28×28 grid has a one-cell rim on each side. Survey North Ridge, East Glebe, South Meadow or West Croft to unlock 28 more buildable cells and 4 resource sites along that edge.</li>
+                <li>🏞️ <b>Land parcels</b> (Land tab): each map (Small 28×28, Medium 44×44, Large 64×64 — chosen on the start menu) has a one-cell rim on each side. Survey North Ridge, East Glebe, South Meadow or West Croft to unlock the rim tiles for building and reveal 4 resource sites along that edge.</li>
               </ul>
             </section>
           </div>
